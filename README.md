@@ -13,6 +13,18 @@ A VS Code extension that automatically pins GitHub Actions to specific commits f
 - **Comprehensive Updates**: Updates entire workflow file at once
 - **Error Handling**: Continues processing other actions if one fails
 
+### Actions lockfile support (experimental)
+
+- **Update Actions Lockfile** — regenerate `.github/workflows/actions.lock` (the
+  format of GitHub's [`gh actions-lock`](https://gh.io/actions-lockfile) CLI,
+  schema `v0.0.3`) from workflows directly under `.github/workflows/`, resolving every
+  `uses:` ref against GitHub and recording commit digests, symbolic refs, and
+  owner/repository IDs. Action manifests and other YAML elsewhere under `.github/`
+  are not treated as workflow entry points
+- **Verify Actions Lockfile** — offline coverage check (no token), or with a
+  token: also verify every recorded commit still matches its ref and flag moved
+  tags, mismatched digests, and repository transfers
+
 ## Installation
 
 ### VSCode
@@ -46,9 +58,11 @@ Click <cursor:extension/OWASP.Github-Workflow-Updater-Extension>
 
 1. Open the Command Palette (`Ctrl+Shift+P` / `Cmd+Shift+P`)
 2. Run `GitHub Workflow Updater: Update All Workflows in Current Folder`
-3. The extension scans all `.yml` and `.yaml` files recursively under the directory of the currently active file, updates any actions that need pinning, and saves the changed files
+3. The extension scans direct `.yml` and `.yaml` children of `.github/workflows`, updates any actions that need pinning, and saves the changed files
 
 You can also right-click any folder in the Explorer and select **Update All Workflows in Current Folder**.
+Composite `action.yml` manifests, Dependabot/actionlint configuration, and other YAML
+outside `.github/workflows` are ignored rather than reported as invalid workflows.
 
 > Note: The command processes every workflow file and continues if one fails. A summary notification shows how many actions were updated, skipped, or errored.
 
@@ -62,7 +76,95 @@ GitHub Workflow Updater: Github Token
 
 This token is required for accessing private repositories and helps avoid rate limits.
 
+## Actions Lockfile (Experimental)
+
+The extension can maintain the same lockfile GitHub's [`gh actions-lock`](https://gh.io/actions-lockfile)
+CLI produces, so GitHub's server-side pin verification can resolve your workflow actions
+to exact commits even when your `uses:` lines name tags or branches.
+
+**Commands:**
+
+- `GitHub Workflow Updater: Update Actions Lockfile` — regenerate `.github/workflows/actions.lock`
+  from all workflows in the current workspace. Each repository action becomes a dependency
+  entry keyed `OWNER/REPO@<ref>` with:
+  - `commit`: the algo-prefixed digest (`sha1-…`) of the ref the workflow uses
+  - `owner_id` / `repo_id`: numeric GitHub IDs (used to detect repository transfers)
+  - `ref`: the symbolic ref (tag or branch) a pinned commit was found under, via reverse lookup
+- `GitHub Workflow Updater: Verify Actions Lockfile` — without a token: offline lockfile
+  coverage (every repo action in your workflows has a pin entry). With a token: additionally
+  checks each recorded commit against the ref's current position on GitHub and flags moved
+  tags, mismatched digests, and transferred repositories.
+
+**Workflow integration:** with `github-workflow-updater.lockfilesEnabled` and
+`github-workflow-updater.updateLockfileWithWorkflows` enabled (both default `true`),
+*Update All Workflows in Current Folder* automatically creates or refreshes the lockfile
+after every completed non-empty workflow scan — even when all pins were already current.
+Single-file updates create or refresh it after changing a workflow. Cancellation or an
+empty workflow scan does not create one; a lockfile failure never breaks the update.
+
+**Local `./` composites are expanded per workflow:** the extension reads each local
+`action.yml`/`action.yaml` (including nested local composites, with cycle detection and the
+depth cap) and adds every reachable remote action to that calling workflow's own pin list.
+A dependency already present elsewhere in the lockfile does not cover a caller that omits it.
+Missing manifests block generation with an actionable error. A local path beneath an
+`actions/checkout` `with.path` prefix is remapped only when that checkout is provably the
+same repository (an omitted `repository`, `${{ github.repository }}`, or a literal match to
+the workspace origin). External or ambiguous checkouts remain errors rather than guessing.
+
+**Local-action diagnostics:** generation errors include the repo-relative workflow path.
+For full lookup details, open **View → Output → GitHub Workflow Updater: Lockfiles** (or
+**Open Logs** on a generation failure). Each unresolved entry names the workflow, local
+reference, available same-repository checkout prefixes, and every attempted `action.yml` /
+`action.yaml` path; successful checkout-prefix remaps are logged too.
+
+**Remote composite actions are followed transitively:** every pinned action's `action.yml` is
+fetched at the pinned commit, nested remote `uses:` become lockfile entries with
+per-entry `uses:` edges. The walk is capped by
+`github-workflow-updater.lockfileMaxDepth` (default 10, the upstream runner's limit);
+a chain that exceeds it **aborts the update with an explicit error** — never a silent
+partial lockfile — naming the setting and the unexpanded actions. Raise the setting
+if your action graph is legitimately deeper. Reusable workflow calls are pinned at
+`OWNER/REPO@REF` — a deliberate divergence from upstream `actions-lockfile` issue #179 so
+generated files pass the offline coverage check. A SHA that is neither a tag commit nor
+a branch head is recorded with its own SHA as `ref`; the extension warns about those
+(GitHub's backend rejects such entries — re-pin through the updater or use a tag ref).
+
+**Byte compatibility:** generated lockfiles are byte-identical to `gh actions-lock`
+output (validated against lockfiles committed by real CLI users).
+
+### Disabling the lockfile integration (backwards compatibility)
+
+The lockfile commands are opt-in, and with the settings below the extension can be
+restored to exactly its pre-lockfile behavior. Organizations that do not want the
+feature at all can turn it off entirely:
+
+```
+"github-workflow-updater.lockfilesEnabled": false
+```
+
+With the setting disabled, both commands decline with a message and the lockfile
+is never touched — including automatic creation or refresh after workflow updates. The
+setting defaults to `true`.
+
+To keep the commands but stop automatic lockfile creation/refresh after workflow updates:
+
+```
+"github-workflow-updater.updateLockfileWithWorkflows": false
+```
+
+Related knob: `github-workflow-updater.lockfileMaxDepth` (number, default 10) —
+see the composite-action note above.
+
+### Lockfile engine
+
+The engine is the published npm package
+[`@gh-action-lock-ts/gh-action-lock-ts`](https://www.npmjs.com/package/@gh-action-lock-ts/gh-action-lock-ts)
+(MIT) — a native TypeScript port of `github/actions-lockfile` format semantics
+and `gh-actions-lock` resolve semantics, published from
+[RichardoC/gh-action-lock-ts](https://github.com/RichardoC/gh-action-lock-ts)
+via OIDC trusted publishing with provenance. No shelling out to `gh`/`git`.
 ## Skip Pinning
+
 
 To prevent an action from being updated, add a `# skip-pinning` comment:
 

@@ -13,9 +13,12 @@ function createMockVscode(options = {}) {
   const replacements = [];
   const openedDocuments = [];
   const savedDocuments = [];
+  const writtenFiles = [];
   const messages = [];
   const shownDocuments = [];
   const progressReports = [];
+  const outputLines = [];
+  const shownOutputChannels = [];
 
   let configuration = {
     suppressTokenWarning: false,
@@ -28,6 +31,9 @@ function createMockVscode(options = {}) {
     }
     static file(fsPath) {
       return new MockUri(fsPath);
+    }
+    static joinPath(base, ...parts) {
+      return new MockUri(path.join(base.fsPath, ...parts));
     }
     toString() {
       return this.fsPath;
@@ -83,6 +89,17 @@ function createMockVscode(options = {}) {
     ConfigurationTarget: { Global: 1 },
     window: {
       activeTextEditor: options.activeTextEditor || null,
+      createOutputChannel(name) {
+        return {
+          appendLine(line) {
+            outputLines.push({ name, line });
+          },
+          show() {
+            shownOutputChannels.push(name);
+          },
+          dispose() {},
+        };
+      },
       createInputBox() {
         return {
           value: "",
@@ -150,6 +167,19 @@ function createMockVscode(options = {}) {
       async findFiles(pattern) {
         return options.findFilesResult || [];
       },
+      fs: {
+        async readFile(uri) {
+          if (documents.has(uri.fsPath)) {
+            return Buffer.from(documents.get(uri.fsPath), "utf8");
+          }
+          throw new Error(`File not found: ${uri.fsPath}`);
+        },
+        async writeFile(uri, content) {
+          const text = Buffer.from(content).toString("utf8");
+          writtenFiles.push({ uri, content: text });
+          documents.set(uri.fsPath, text);
+        },
+      },
       async applyEdit() {
         return true;
       },
@@ -168,22 +198,28 @@ function createMockVscode(options = {}) {
     replacements,
     openedDocuments,
     savedDocuments,
+    writtenFiles,
     messages,
     shownDocuments,
     progressReports,
+    outputLines,
+    shownOutputChannels,
     setConfiguration(value) {
       configuration = { ...configuration, ...value };
     },
   };
 }
 
-function loadExtension(mockVscode, mockGithubApi) {
+function loadExtension(mockVscode, mockGithubApi, mockLockfileService) {
   Module._load = function (request, parent, isMain) {
     if (request === "vscode") {
       return mockVscode;
     }
     if (request === "./githubApi" && mockGithubApi && parent && parent.filename && parent.filename.endsWith("out/extension.js")) {
       return mockGithubApi;
+    }
+    if (request === "./lockfileService" && mockLockfileService && parent && parent.filename && parent.filename.endsWith("out/extension.js")) {
+      return mockLockfileService;
     }
     return originalLoad(request, parent, isMain);
   };
@@ -267,14 +303,74 @@ test("getCurrentFolder falls back to first workspace folder", () => {
   assert.equal(folder.fsPath, "/repo");
 });
 
-test("findWorkflowFiles returns the correct relative pattern", () => {
+test("findWorkflowFiles searches only real workflow entry points", () => {
   const { mockVscode } = createMockVscode();
   const extension = loadExtension(mockVscode);
 
-  const folder = mockVscode.Uri.file("/repo");
-  const pattern = extension.findWorkflowFiles(folder);
-  assert.equal(pattern.base, "/repo");
-  assert.equal(pattern.pattern, "**/*.{yml,yaml}");
+  const root = mockVscode.Uri.file("/repo");
+  const rootPattern = extension.findWorkflowFiles(root);
+  assert.equal(rootPattern.base, "/repo");
+  assert.equal(rootPattern.pattern, ".github/workflows/*.{yml,yaml}");
+
+  const workflows = mockVscode.Uri.file("/repo/.github/workflows");
+  const workflowsPattern = extension.findWorkflowFiles(workflows);
+  assert.equal(workflowsPattern.base, "/repo/.github/workflows");
+  assert.equal(workflowsPattern.pattern, "*.{yml,yaml}");
+
+  const github = mockVscode.Uri.file("/repo/.github");
+  assert.equal(
+    extension.findWorkflowFiles(github).pattern,
+    "workflows/*.{yml,yaml}"
+  );
+});
+
+test("workflow discovery excludes action manifests and other GitHub YAML", () => {
+  const { mockVscode } = createMockVscode();
+  const extension = loadExtension(mockVscode);
+  const root = "/Users/richard/src/monorepo";
+  const decoys = [
+    ".github/dependabot.yml",
+    ".github/actionlint.yaml",
+    ".github/actions/jira-forge-release/action.yml",
+    ".github/actions/setup-kikimora-ops/action.yml",
+    ".github/skills/tessl__test-code-review/agents/openai.yaml",
+    ".github/actions/capture-agent-diagnostics/action.yml",
+    ".github/actions/jira-forge-native-lint/action.yml",
+    ".github/actions/setup-tess/action.yml",
+    ".github/actions/deploy-storybook-to-vercel/action.yml",
+    ".github/actions/publish-github-api-observations/action.yml",
+    ".github/actions/detect-affected/action.yml",
+    ".github/actions/report-cli-tests/action.yml",
+    ".github/ci-watch/ignore.yml",
+    ".github/actions/ecr-push/action.yml",
+    ".github/actions/setup-github-api-observer/action.yml",
+    ".github/actions/build-frontend-container/action.yml",
+    ".github/actions/setup-bun-deps/action.yml",
+    ".github/actions/collect-agent-logs/action.yml",
+    ".github/workflows/nested/config.yml",
+  ];
+
+  for (const decoy of decoys) {
+    assert.equal(
+      extension.isWorkflowFileForFolder(root, path.join(root, decoy)),
+      false,
+      decoy
+    );
+  }
+  assert.equal(
+    extension.isWorkflowFileForFolder(
+      root,
+      path.join(root, ".github/workflows/ci.yml")
+    ),
+    true
+  );
+  assert.equal(
+    extension.isWorkflowFileForFolder(
+      path.join(root, ".github/workflows"),
+      path.join(root, ".github/workflows/reusable.yaml")
+    ),
+    true
+  );
 });
 
 test("processWorkflowContent returns updates for outdated actions", async () => {
@@ -520,4 +616,172 @@ test("updateAllWorkflows command processes and saves workflow files", async () =
   const infoMessage = messages.find((m) => m.type === "info");
   assert.ok(infoMessage);
   assert.ok(infoMessage.message.includes("Updated"));
+});
+
+test("updateAllWorkflows creates a missing lockfile even when pins are current", async () => {
+  const commit = "11bd71901bbe5b1630ceea73d27597364c9af683";
+  const filePath = "/repo/.github/workflows/ci.yml";
+  const workflowContent = [
+    "jobs:",
+    "  test:",
+    "    steps:",
+    `      - uses: actions/checkout@${commit} # v4.2.2`,
+    "        with:",
+    "          path: _checkout",
+    "      - uses: ./_checkout/.github/actions/setup-deps",
+  ].join("\n");
+  const localManifest = "runs:\n  using: composite\n  steps: []\n";
+  const documents = new Map([
+    [filePath, workflowContent],
+    ["/repo/.github/actions/setup-deps/action.yaml", localManifest],
+  ]);
+  const {
+    mockVscode,
+    registeredCommands,
+    savedDocuments,
+    writtenFiles,
+    messages,
+    outputLines,
+    setConfiguration,
+  } = createMockVscode({
+    documents,
+    findFilesResult: [{ fsPath: filePath }],
+    workspaceFolders: [
+      { uri: { fsPath: "/repo" }, name: "repo", index: 0 },
+    ],
+  });
+  setConfiguration({
+    suppressTokenWarning: true,
+    lockfilesEnabled: true,
+    updateLockfileWithWorkflows: true,
+  });
+
+  const mockGithubApi = {
+    GitHubApiService: class {
+      async getLatestActionVersion() {
+        return {
+          latestVersion: "v4.2.2",
+          latestCommit: commit,
+          publishedAt: new Date("2024-01-01"),
+        };
+      }
+      async findTagForCommit() {
+        return undefined;
+      }
+      async findBranchForCommit() {
+        return undefined;
+      }
+    },
+  };
+  const actualLockfileService = require("../out/lockfileService");
+  let buildCalls = 0;
+  const mockLockfileService = {
+    ...actualLockfileService,
+    async buildLockfile(sources, api) {
+      buildCalls++;
+      assert.equal(sources.length, 1);
+      assert.equal(sources[0].path, ".github/workflows/ci.yml");
+      assert.equal(
+        await api.readLocalActionYml(
+          "_checkout/.github/actions/setup-deps",
+          ".github/workflows/ci.yml"
+        ),
+        localManifest,
+        "the command injects its cached VS Code action.yaml reader"
+      );
+      return { text: "generated actions.lock\n", warnings: [], errors: [] };
+    },
+    readLockfile() {
+      return {
+        dependencies: new Map([["actions/checkout@v4.2.2", {}]]),
+        workflows: new Map([[".github/workflows/ci.yml", {}]]),
+      };
+    },
+  };
+
+  const extension = loadExtension(
+    mockVscode,
+    mockGithubApi,
+    mockLockfileService
+  );
+  const context = {
+    subscriptions: [],
+    secrets: { get: async () => "" },
+  };
+  extension.activate(context);
+  const command = registeredCommands.find(
+    (candidate) =>
+      candidate.commandId === "github-workflow-updater.updateAllWorkflows"
+  );
+  assert.ok(command);
+
+  await command.callback(mockVscode.Uri.file("/repo"));
+
+  assert.equal(savedDocuments.length, 0, "already-current workflow is unchanged");
+  assert.equal(
+    buildCalls,
+    1,
+    `lockfile generation runs after the scan; messages: ${JSON.stringify(messages)}`
+  );
+  assert.equal(writtenFiles.length, 1);
+  assert.equal(
+    writtenFiles[0].uri.fsPath,
+    "/repo/.github/workflows/actions.lock"
+  );
+  assert.equal(writtenFiles[0].content, "generated actions.lock\n");
+  assert.ok(
+    outputLines.some(
+      ({ name, line }) =>
+        name === "GitHub Workflow Updater: Lockfiles" &&
+        line.includes("REMAPPED workflow=.github/workflows/ci.yml") &&
+        line.includes("with.path=_checkout")
+    )
+  );
+  assert.ok(
+    messages.some(
+      (message) =>
+        message.type === "info" &&
+        message.message.includes("Actions lockfile written")
+    )
+  );
+});
+
+test("local-action diagnostics name the workflow and every attempted manifest path", async () => {
+  const { mockVscode, outputLines } = createMockVscode();
+  const extension = loadExtension(mockVscode);
+  const source = {
+    path: ".github/workflows/build.yml",
+    content: [
+      "jobs:",
+      "  build:",
+      "    steps:",
+      "      - uses: actions/checkout@v5",
+      "        with:",
+      "          path: candidate",
+      "      - uses: ./candidate/.github/actions/babel",
+    ].join("\n"),
+  };
+  const read = await extension.createLocalActionYmlReader(
+    mockVscode.Uri.file("/repo"),
+    [source]
+  );
+  assert.equal(
+    await read("candidate/.github/actions/babel", source.path),
+    undefined
+  );
+  const entry = outputLines.find(({ name, line }) =>
+    name === "GitHub Workflow Updater: Lockfiles" &&
+    line.includes("UNRESOLVED workflow=.github/workflows/build.yml")
+  );
+  assert.ok(entry, JSON.stringify(outputLines));
+  assert.match(entry.line, /local=\.\/candidate\/\.github\/actions\/babel/);
+  assert.match(entry.line, /sameRepositoryCheckoutPaths=\[candidate\]/);
+  assert.match(
+    entry.line,
+    /\/repo\/candidate\/\.github\/actions\/babel\/action\.yml/
+  );
+  assert.match(
+    entry.line,
+    /\/repo\/\.github\/actions\/babel\/action\.yaml/
+  );
 });

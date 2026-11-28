@@ -276,3 +276,43 @@ test("reusable workflows are mapped to the repository while preserving the workf
   assert.equal(action.repository, "owner/repo");
   assert.equal(action.fullPath, "owner/repo/.github/workflows/reusable.yml");
 });
+
+test("same-repository checkout prefixes are safe only when proven and unambiguous", () => {
+  const content = `
+jobs:
+  build:
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          path: candidate
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          repository: octo/monorepo
+          path: tooling
+      - uses: actions/checkout@v5
+        with:
+          repository: \${{ github.repository }}
+          path: _workflow
+      - uses: actions/checkout@v5
+        with:
+          repository: octo/other-repository
+          path: deploy-action
+      - uses: actions/checkout@v5
+        with:
+          path: candidate
+      - uses: actions/checkout@v5
+        with:
+          repository: octo/external-too
+          path: candidate
+`;
+  assert.deepEqual(
+    WorkflowParser.collectSameRepositoryCheckoutPaths(content, "octo/monorepo"),
+    ["_workflow", "tooling"],
+    "self/explicit-self prefixes pass; external and conflicting prefixes do not"
+  );
+  assert.deepEqual(
+    WorkflowParser.collectSameRepositoryCheckoutPaths(content),
+    ["_workflow"],
+    "github.repository remains intrinsic; literal repositories are never guessed"
+  );
+});

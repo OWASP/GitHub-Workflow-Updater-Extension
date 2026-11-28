@@ -334,4 +334,177 @@ export class GitHubApiService {
             .filter(tag => semver.valid(tag.name))
             .sort((a, b) => semver.rcompare(a.name, b.name));
     }
+
+    // ── Lockfile support ────────────────────────────────────────────────────
+
+    /**
+     * Numeric identity of a repository: the host-specific owner and repo IDs
+     * that the actions.lock schema records under owner_id/repo_id. IDs are
+     * stable across renames, which is what makes them useful for detecting
+     * repository transfers.
+     */
+    async getRepositoryIdentity(repository: string): Promise<{ ownerId: number; repoId: number } | undefined> {
+        const url = `https://api.github.com/repos/${repository}`;
+        try {
+            const repo = await this.makeRequest(url);
+            if (typeof repo?.owner?.id !== 'number' || typeof repo?.id !== 'number') {
+                return undefined;
+            }
+            return { ownerId: repo.owner.id, repoId: repo.id };
+        } catch (error) {
+            console.error(`Failed to get repository identity for ${repository}: ${error}`);
+            return undefined;
+        }
+    }
+
+    /**
+     * The commit a tag resolves to, peeling annotated tag objects one level
+     * (the same logic getCommitForTag already used, now public).
+     */
+    async resolveTagCommit(repository: string, tagName: string): Promise<string | undefined> {
+        try {
+            return (await this.getCommitForTag(repository, tagName)) || undefined;
+        } catch {
+            return undefined;
+        }
+    }
+
+    /**
+     * The current commit of a branch.
+     */
+    async resolveBranchCommit(repository: string, branch: string): Promise<string | undefined> {
+        const url = `https://api.github.com/repos/${repository}/git/refs/heads/${encodeURIComponent(branch)}`;
+        try {
+            const ref = await this.makeRequest(url);
+            return ref?.object?.type === 'commit' ? ref.object.sha : undefined;
+        } catch {
+            return undefined;
+        }
+    }
+
+    /**
+     * Find a tag whose commit equals `sha`. Scans up to `maxTags` tags
+     * (paged 100 at a time). Returns the first matching tag name.
+     *
+     * Pass 1 compares commit SHAs directly. Annotated tags, however, list the
+     * TAG OBJECT's sha on this endpoint — so on a miss, pass 2 peels the
+     * newest candidates through git/refs (the same peel solveTagCommit uses,
+     * bounded by `maxPeels`) before giving up and letting the caller record
+     * the SHA itself.
+     */
+    async findTagForCommit(repository: string, sha: string, maxTags = 300, maxPeels = 25): Promise<string | undefined> {
+        const lower = sha.toLowerCase();
+        let peeled = 0;
+        for (let page = 1; page * 100 <= maxTags + 100; page++) {
+            const url = `https://api.github.com/repos/${repository}/tags?per_page=100&page=${page}`;
+            let tags: GitHubTag[];
+            try {
+                tags = await this.makeRequest(url);
+            } catch {
+                return undefined;
+            }
+            if (!Array.isArray(tags) || tags.length === 0) {
+                return undefined;
+            }
+            for (const tag of tags) {
+                if (tag?.commit?.sha?.toLowerCase() === lower) {
+                    return tag.name;
+                }
+            }
+            if (page === 1) {
+                // Pass 2, once per repo: peel annotated-tag candidates (their
+                // listed sha is the tag object, not the commit).
+                for (const tag of tags) {
+                    if (peeled >= maxPeels || !tag?.name) {
+                        break;
+                    }
+                    try {
+                        const commit = await this.getCommitForTag(repository, tag.name);
+                        peeled++;
+                        if (commit && commit.toLowerCase() === lower) {
+                            return tag.name;
+                        }
+                    } catch {
+                        // skip candidate on transport failure
+                    }
+                }
+            }
+            if (tags.length < 100) {
+                return undefined;
+            }
+        }
+        return undefined;
+    }
+
+    /**
+     * Fetch an action.yml/action.yaml file at a commit/ref, as raw text.
+     * Mirrors the library's LockfileResolver.fetchActionYml contract:
+     * undefined = not found; enforces the 1 MiB cap the lockfile spec uses.
+     */
+    async fetchActionYml(repository: string, ref: string): Promise<string | undefined> {
+        const primary = await this.makeRawRequest(
+            `https://api.github.com/repos/${repository}/action.yml?ref=${encodeURIComponent(ref)}`
+        );
+        if (primary !== undefined) {
+            return primary;
+        }
+        return this.makeRawRequest(
+            `https://api.github.com/repos/${repository}/action.yaml?ref=${encodeURIComponent(ref)}`
+        );
+    }
+
+    /** GET returning decoded raw body text (contents API, raw media type). */
+    private async makeRawRequest(url: string): Promise<string | undefined> {
+        const result = await new Promise<string | undefined>((resolve, reject) => {
+            const options = {
+                headers: {
+                    'User-Agent': 'GitHub-Workflow-Updater-VSCode',
+                    'Accept': 'application/vnd.github.raw+json',
+                    ...(this.token ? { 'Authorization': `token ${this.token}` } : {}),
+                },
+                timeout: 10000,
+            } as https.RequestOptions;
+            const req = https.get(url, options, (res) => {
+                if (res.statusCode !== 200) {
+                    res.resume();
+                    resolve(undefined);
+                    return;
+                }
+                const chunks: Buffer[] = [];
+                let size = 0;
+                res.on('data', (chunk: Buffer) => {
+                    size += chunk.length;
+                    if (size > this.maxActionMetaBytes) {
+                        req.destroy();
+                        resolve(undefined);
+                        return;
+                    }
+                    chunks.push(chunk);
+                });
+                res.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+                res.on('error', reject);
+            });
+            req.on('error', reject);
+        });
+        return result;
+    }
+
+    private readonly maxActionMetaBytes = 1 << 20;
+
+    /**
+     * Find a branch whose HEAD equals `sha` (GitHub's branches-where-head API).
+     * Note this can miss branches where the commit is in history but not HEAD.
+     */
+    async findBranchForCommit(repository: string, sha: string): Promise<string | undefined> {
+        const url = `https://api.github.com/repos/${repository}/commits/${encodeURIComponent(sha)}/branches-where-head`;
+        try {
+            const branches = await this.makeRequest(url);
+            if (Array.isArray(branches) && branches.length > 0 && typeof branches[0]?.name === 'string') {
+                return branches[0].name;
+            }
+            return undefined;
+        } catch {
+            return undefined;
+        }
+    }
 }

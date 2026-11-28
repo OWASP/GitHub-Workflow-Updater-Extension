@@ -33,7 +33,9 @@
     "onCommand:github-workflow-updater.updateWorkflow",
     "onCommand:github-workflow-updater.updateAllWorkflows",
     "onCommand:github-workflow-updater.configureToken",
-    "onStartupFinished"
+    "onStartupFinished",
+    "onCommand:github-workflow-updater.updateActionsLockfile",
+    "onCommand:github-workflow-updater.verifyActionsLockfile"
   ],
   "main": "./out/extension.js",
   "contributes": {
@@ -54,6 +56,18 @@
         "command": "github-workflow-updater.configureToken",
         "title": "Configure GitHub Token",
         "category": "GitHub Workflow Updater"
+      },
+      {
+        "command": "github-workflow-updater.updateActionsLockfile",
+        "title": "Update Actions Lockfile",
+        "category": "GitHub Workflow Updater",
+        "icon": "$(lock)"
+      },
+      {
+        "command": "github-workflow-updater.verifyActionsLockfile",
+        "title": "Verify Actions Lockfile",
+        "category": "GitHub Workflow Updater",
+        "icon": "$(shield-check)"
       }
     ],
     "menus": {
@@ -92,6 +106,25 @@
           "default": false,
           "description": "Suppress warning about missing GitHub token",
           "scope": "application"
+        },
+        "github-workflow-updater.lockfilesEnabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Enable the Actions lockfile integration (Update/Verify Actions Lockfile commands). Set to false to disable the integration entirely, preserving the extension's pre-lockfile behavior.",
+          "scope": "application"
+        },
+        "github-workflow-updater.lockfileMaxDepth": {
+          "type": "number",
+          "default": 10,
+          "minimum": 0,
+          "description": "Maximum composite-action recursion depth when generating the Actions lockfile (the upstream runner's limit is 10). A chain deeper than this aborts the update with an explicit error; raise this value if your action graph is legitimately deeper.",
+          "scope": "application"
+        },
+        "github-workflow-updater.updateLockfileWithWorkflows": {
+          "type": "boolean",
+          "default": true,
+          "description": "When Update GitHub Workflow Actions (or Update All Workflows in Current Folder) changes one or more workflows, automatically refresh .github/workflows/actions.lock so pins stay in sync. Only refreshes a lockfile that already exists - one is never created as a side effect. No-op when lockfilesEnabled is false or no workflow changed.",
+          "scope": "application"
         }
       }
     }
@@ -109,7 +142,7 @@
     "@rollup/plugin-commonjs": "^29.0.3",
     "@rollup/plugin-node-resolve": "^16.0.3",
     "@rollup/plugin-terser": "^1.0.0",
-    "@types/node": "^16.18.126",
+    "@types/node": "^22.0.0",
     "@types/semver": "^7.7.0",
     "@types/vscode": "^1.97.0",
     "@vscode/vsce": "^3.9.2",
@@ -117,6 +150,7 @@
     "typescript": "^7.0.2"
   },
   "dependencies": {
+    "@gh-action-lock-ts/gh-action-lock-ts": "^0.0.4",
     "semver": "^7.8.5",
     "yaml": "^2.9.0"
   },

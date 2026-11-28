@@ -12,6 +12,7 @@ test-workflow.yml
 scripts/**
 *.vsix
 node_modules/**
+vendor/**
 out/githubApi.js
 out/workflowParser.js
 logo.jpg

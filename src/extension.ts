@@ -2,6 +2,25 @@ import * as vscode from "vscode";
 import * as path from "path";
 import { GitHubApiService } from "./githubApi";
 import { WorkflowParser, UpdateResult } from "./workflowParser";
+import {
+    buildLockfile,
+    collectUses,
+    isLockfileError,
+    readLockfile,
+    updateLockfile,
+    verifyLockfileCoverage,
+    verifyLockfilePins,
+    isLockfileIntegrationEnabled,
+    isLockfileSyncOnUpdateEnabled,
+    lockfileApiFromClient,
+    type WorkflowSource,
+} from "./lockfileService";
+import {
+  FetchGitHubClient,
+  LOCKFILE_PATH,
+  isMaxDepthExceededError,
+} from "@gh-action-lock-ts/gh-action-lock-ts";
+import type { ParsedLockfile, VerifyLocalFinding, VerifyPinsFinding } from "@gh-action-lock-ts/gh-action-lock-ts";
 
 interface CooldownSkip {
   repository: string;
@@ -18,34 +37,87 @@ interface ProcessResult {
   actionsFound: number;
 }
 
+/**
+ * Registers a command with a last-resort error barrier: an unhandled
+ * exception surfaces with its actual message + stack (and a Copy Details
+ * action) instead of VS Code's generic "Command '…' resulted in an error",
+ * which reveals nothing about the cause.
+ */
+function registerCommandSafe(
+  context: vscode.ExtensionContext,
+  commandId: string,
+  run: (...args: unknown[]) => Promise<void>
+): vscode.Disposable {
+  const disposable = vscode.commands.registerCommand(
+    commandId,
+    async (...args: unknown[]) => {
+      try {
+        await run(...args);
+      } catch (error) {
+        const detail =
+          error instanceof Error
+            ? `${error.message}${error.stack ? `\n${error.stack}` : ""}`
+            : String(error);
+        console.error(`github-workflow-updater command ${commandId} failed:`, error);
+        void vscode.window
+          .showErrorMessage(
+            `GitHub Workflow Updater internal error: ${detail}`,
+            "Copy Details"
+          )
+          .then((selection) => {
+            if (selection === "Copy Details") {
+              void vscode.env.clipboard.writeText(detail);
+            }
+          });
+      }
+    }
+  );
+  context.subscriptions.push(disposable);
+  return disposable;
+}
+
 export function activate(context: vscode.ExtensionContext) {
   // Migrate existing token from configuration to secret storage
   migrateTokenToSecretStorage(context);
 
-  const updateCommand = vscode.commands.registerCommand(
+  registerCommandSafe(
+    context,
     "github-workflow-updater.updateWorkflow",
-    async (uri?: vscode.Uri) => {
-      await updateWorkflowCommand(context, uri);
+    async (...args: unknown[]) => {
+      await updateWorkflowCommand(context, args[0] as vscode.Uri | undefined);
     }
   );
 
-  const updateAllCommand = vscode.commands.registerCommand(
+  registerCommandSafe(
+    context,
     "github-workflow-updater.updateAllWorkflows",
-    async (uri?: vscode.Uri) => {
-      await updateAllWorkflowsInCurrentFolder(context, uri);
+    async (...args: unknown[]) => {
+      await updateAllWorkflowsInCurrentFolder(
+        context,
+        args[0] as vscode.Uri | undefined
+      );
     }
   );
 
-  const configureTokenCommand = vscode.commands.registerCommand(
-    "github-workflow-updater.configureToken",
+  registerCommandSafe(context, "github-workflow-updater.configureToken", async () => {
+    await configureToken(context);
+  });
+
+  registerCommandSafe(
+    context,
+    "github-workflow-updater.updateActionsLockfile",
     async () => {
-      await configureToken(context);
+      await updateActionsLockfileCommand(context);
     }
   );
 
-  context.subscriptions.push(updateCommand);
-  context.subscriptions.push(updateAllCommand);
-  context.subscriptions.push(configureTokenCommand);
+  registerCommandSafe(
+    context,
+    "github-workflow-updater.verifyActionsLockfile",
+    async () => {
+      await verifyActionsLockfileCommand(context);
+    }
+  );
 }
 
 async function updateWorkflowCommand(
@@ -163,6 +235,10 @@ async function updateWorkflowCommand(
         }
 
         await applyWorkflowUpdates(document, result.updates);
+
+        if (result.updates.length > 0) {
+          await syncLockfileAfterWorkflowUpdate(context);
+        }
 
         // Show summary
         if (result.updates.length > 0) {
@@ -387,8 +463,45 @@ function getCurrentFolder(uri?: vscode.Uri): vscode.Uri | undefined {
   return undefined;
 }
 
+/**
+ * GitHub only treats direct YAML children of .github/workflows as workflow
+ * entry points. Keep discovery rooted there even when the command is invoked
+ * on the repository root; scanning every YAML file mistakes action manifests,
+ * Dependabot config, actionlint config, and unrelated tool config for workflows.
+ */
+function workflowSearchPrefix(folderPath: string): string {
+  const normalized = folderPath.replace(/\\/g, "/").replace(/\/+$/, "");
+  if (normalized.endsWith("/.github/workflows")) {
+    return "";
+  }
+  if (normalized.endsWith("/.github")) {
+    return "workflows/";
+  }
+  return ".github/workflows/";
+}
+
+function isWorkflowFileForFolder(folderPath: string, filePath: string): boolean {
+  const relative = path
+    .relative(folderPath, filePath)
+    .split(path.sep)
+    .join("/");
+  const prefix = workflowSearchPrefix(folderPath);
+  if (!relative.startsWith(prefix)) {
+    return false;
+  }
+  const workflowRelativePath = relative.slice(prefix.length);
+  return (
+    workflowRelativePath.length > 0 &&
+    !workflowRelativePath.includes("/") &&
+    /\.(yml|yaml)$/i.test(workflowRelativePath)
+  );
+}
+
 function findWorkflowFiles(folder: vscode.Uri): vscode.RelativePattern {
-  return new vscode.RelativePattern(folder, "**/*.{yml,yaml}");
+  return new vscode.RelativePattern(
+    folder,
+    `${workflowSearchPrefix(folder.fsPath)}*.{yml,yaml}`
+  );
 }
 
 async function updateAllWorkflowsInCurrentFolder(
@@ -429,7 +542,11 @@ async function updateAllWorkflowsInCurrentFolder(
     }
   }
 
-  const files = await vscode.workspace.findFiles(findWorkflowFiles(currentFolder));
+  const files = (
+    await vscode.workspace.findFiles(findWorkflowFiles(currentFolder))
+  ).filter((file) =>
+    isWorkflowFileForFolder(currentFolder.fsPath, file.fsPath)
+  );
 
   if (files.length === 0) {
     vscode.window.showInformationMessage(
@@ -517,6 +634,13 @@ async function updateAllWorkflowsInCurrentFolder(
         }
       }
 
+      // Update All is an explicit repository-maintenance action: create or
+      // refresh the lockfile after a completed scan even when every pin was
+      // already current. Do not create one for an empty scan or a cancelled run.
+      if (!token.isCancellationRequested) {
+        await syncLockfileAfterWorkflowUpdate(context);
+      }
+
       if (allUpdates.length === 0 && allCooldownSkips.length === 0) {
         if (allErrors.length > 0) {
           vscode.window
@@ -577,6 +701,507 @@ function isLikelyWorkflowFile(content: string): boolean {
     content.includes("uses:") &&
     (content.includes("jobs:") || content.includes("on:"))
   );
+}
+
+// ── Actions lockfile commands ──────────────────────────────────────────
+
+/**
+ * Backwards-compatibility gate: `github-workflow-updater.lockfilesEnabled`
+ * (default true). When explicitly false, both lockfile commands decline
+ * with a message and the extension behaves exactly as before this feature.
+ */
+function lockfilesEnabled(): boolean {
+  const config = vscode.workspace.getConfiguration("github-workflow-updater");
+  if (!isLockfileIntegrationEnabled((key) => config.get(key))) {
+    vscode.window.showInformationMessage(
+      "Actions lockfile commands are disabled via the 'github-workflow-updater.lockfilesEnabled' setting."
+    );
+    return false;
+  }
+  return true;
+}
+
+function getRepositoryRoot(): vscode.Uri | undefined {
+  const workspaceFolder = vscode.workspace.workspaceFolders?.[0];
+  if (workspaceFolder) {
+    return workspaceFolder.uri;
+  }
+
+  const editor = vscode.window.activeTextEditor;
+  if (editor?.document?.uri) {
+    // Walk up from the active editor to find a .github/workflows directory.
+    let dir = path.dirname(editor.document.uri.fsPath);
+    for (let i = 0; i < 5; i++) {
+      if (
+        vscode.workspace.getWorkspaceFolder(vscode.Uri.file(dir)) ===
+        undefined
+      ) {
+        break;
+      }
+      const candidate = path.join(dir, ".github", "workflows");
+      if (fsExistsSync(candidate)) {
+        return vscode.Uri.file(dir);
+      }
+      const parent = path.dirname(dir);
+      if (parent === dir) {
+        break;
+      }
+      dir = parent;
+    }
+    return vscode.Uri.file(path.dirname(editor.document.uri.fsPath));
+  }
+
+  return undefined;
+}
+
+/** fs.existsSync wrapper, kept trivial for testability. */
+function fsExistsSync(target: string): boolean {
+  try {
+    return require("fs")?.existsSync?.(target) ?? false;
+  } catch {
+    return false;
+  }
+}
+
+async function readTextFile(uri: vscode.Uri): Promise<string | undefined> {
+  try {
+    const bytes = await vscode.workspace.fs.readFile(uri);
+    return Buffer.from(bytes).toString("utf8");
+  } catch {
+    return undefined;
+  }
+}
+
+let lockfileOutputChannel: vscode.OutputChannel | undefined;
+
+function lockfileLog(message: string): void {
+  // Tests without the full VS Code UI surface simply skip diagnostics.
+  if (typeof vscode.window.createOutputChannel !== "function") return;
+  lockfileOutputChannel ??= vscode.window.createOutputChannel(
+    "GitHub Workflow Updater: Lockfiles"
+  );
+  lockfileOutputChannel.appendLine(
+    `${new Date().toISOString()} ${message}`
+  );
+}
+
+function showLockfileLogs(): void {
+  lockfileOutputChannel?.show(true);
+}
+
+/** Read origin (or the first remote) without shelling out to git. */
+async function readCurrentRepositoryNwo(
+  root: vscode.Uri
+): Promise<string | undefined> {
+  const config = await readTextFile(
+    vscode.Uri.joinPath(root, ".git", "config")
+  );
+  if (config === undefined) return undefined;
+  const remotes: { name: string; url: string }[] = [];
+  const section = /\[remote\s+"([^"]+)"\]([\s\S]*?)(?=\n\[|$)/g;
+  for (let match = section.exec(config); match; match = section.exec(config)) {
+    const url = match[2]?.match(/^\s*url\s*=\s*(.+?)\s*$/m)?.[1];
+    if (url) remotes.push({ name: match[1]!, url });
+  }
+  const remote =
+    remotes.find(({ name }) => name === "origin") ?? remotes[0];
+  if (!remote) return undefined;
+  const value = remote.url.trim();
+  let pathPart = value;
+  try {
+    if (value.includes("://")) pathPart = new URL(value).pathname;
+    else if (value.includes(":")) pathPart = value.slice(value.indexOf(":") + 1);
+  } catch {
+    return undefined;
+  }
+  const parts = pathPart.split("/").filter(Boolean);
+  if (parts.length < 2) return undefined;
+  const repo = parts.at(-1)!.replace(/\.git$/i, "");
+  return `${parts.at(-2)}/${repo}`;
+}
+
+interface LocalManifestLookup {
+  contents: string | undefined;
+  attempted: string[];
+}
+
+async function createLocalActionYmlReader(
+  root: vscode.Uri,
+  sources: readonly WorkflowSource[]
+): Promise<(actionPath: string, workflowPath: string) => Promise<string | undefined>> {
+  const currentRepository = await readCurrentRepositoryNwo(root);
+  const checkoutPaths = new Map<string, string[]>();
+  for (const source of sources) {
+    checkoutPaths.set(
+      source.path,
+      WorkflowParser.collectSameRepositoryCheckoutPaths(
+        source.content,
+        currentRepository
+      )
+    );
+  }
+
+  const manifestCache = new Map<string, Promise<LocalManifestLookup>>();
+  const readAt = (actionPath: string): Promise<LocalManifestLookup> => {
+    const cached = manifestCache.get(actionPath);
+    if (cached !== undefined) return cached;
+    const pending = (async (): Promise<LocalManifestLookup> => {
+      const parts = actionPath === "" ? [] : actionPath.split("/");
+      if (parts.some((part) => part === "." || part === ".." || part === "")) {
+        throw new Error(`unsafe local action path: ${actionPath}`);
+      }
+      const actionDir = vscode.Uri.joinPath(root, ...parts);
+      const attempted: string[] = [];
+      for (const fileName of ["action.yml", "action.yaml"]) {
+        const uri = vscode.Uri.joinPath(actionDir, fileName);
+        attempted.push(uri.fsPath);
+        const contents = await readTextFile(uri);
+        if (contents !== undefined) return { contents, attempted };
+      }
+      return { contents: undefined, attempted };
+    })();
+    manifestCache.set(actionPath, pending);
+    return pending;
+  };
+
+  const lookupCache = new Map<string, Promise<string | undefined>>();
+  return (actionPath: string, workflowPath: string) => {
+    const key = `${workflowPath}\0${actionPath}`;
+    const cached = lookupCache.get(key);
+    if (cached !== undefined) return cached;
+    const pending = (async () => {
+      const actionLabel = actionPath === "" ? "./" : `./${actionPath}`;
+      const direct = await readAt(actionPath);
+      if (direct.contents !== undefined) return direct.contents;
+
+      const prefixes = (checkoutPaths.get(workflowPath) ?? [])
+        .slice()
+        .sort((a, b) => b.length - a.length || (a < b ? -1 : 1));
+      const attempted = [...direct.attempted];
+      for (const prefix of prefixes) {
+        if (actionPath !== prefix && !actionPath.startsWith(`${prefix}/`)) {
+          continue;
+        }
+        const remapped = actionPath.slice(prefix.length).replace(/^\//, "");
+        const resolved = await readAt(remapped);
+        attempted.push(...resolved.attempted);
+        if (resolved.contents !== undefined) {
+          lockfileLog(
+            `REMAPPED workflow=${workflowPath} local=${actionLabel} to=./${remapped} reason=same-repository actions/checkout with.path=${prefix}`
+          );
+          return resolved.contents;
+        }
+      }
+
+      lockfileLog(
+        `UNRESOLVED workflow=${workflowPath} local=${actionLabel} sameRepositoryCheckoutPaths=[${prefixes.join(", ")}] attempted=[${attempted.join(", ")}]`
+      );
+      return undefined;
+    })();
+    lookupCache.set(key, pending);
+    return pending;
+  };
+}
+
+/** Repo-relative workflow sources, workspace-rooted. */
+async function collectLockfileSources(
+  root: vscode.Uri
+): Promise<WorkflowSource[]> {
+  const workflowsDirUri = vscode.Uri.joinPath(root, ".github", "workflows");
+  const pattern = new vscode.RelativePattern(workflowsDirUri, "*.{yml,yaml}");
+  const files = (await vscode.workspace.findFiles(pattern, null)).filter(
+    (file) => isWorkflowFileForFolder(root.fsPath, file.fsPath)
+  );
+  const sources: WorkflowSource[] = [];
+  for (const file of files) {
+    const content = await readTextFile(file);
+    if (content === undefined) {
+      continue;
+    }
+    const relative = path.relative(root.fsPath, file.fsPath).split(path.sep).join("/");
+    sources.push({ path: relative, content });
+  }
+  sources.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+  return sources;
+}
+
+/**
+ * Composite-action recursion cap for lockfile generation
+ * (github-workflow-updater.lockfileMaxDepth, default 10 = the upstream
+ * runner's limit). A chain deeper than this fails the update explicitly;
+ * raising the value is how a legitimately deeper chain is configured okay.
+ */
+function lockfileMaxDepth(): number {
+  const value = vscode.workspace
+    .getConfiguration("github-workflow-updater")
+    .get<number>("lockfileMaxDepth");
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? Math.floor(value) : 10;
+}
+
+/**
+ * Post-update hook for `github-workflow-updater.updateLockfileWithWorkflows`
+ * (default true): create or refresh .github/workflows/actions.lock so pins
+ * stay in sync. Update All invokes this after every completed non-empty scan,
+ * even when its pins were already current; single-file updates invoke it after
+ * changing a workflow. A lockfile failure never breaks the workflow-update
+ * flow that invoked this hook.
+ */
+async function syncLockfileAfterWorkflowUpdate(
+  context: vscode.ExtensionContext
+): Promise<void> {
+  const config = vscode.workspace.getConfiguration("github-workflow-updater");
+  if (
+    !lockfilesEnabled() ||
+    !isLockfileSyncOnUpdateEnabled((key) => config.get(key))
+  ) {
+    return;
+  }
+  const root = getRepositoryRoot();
+  if (!root) {
+    return;
+  }
+  try {
+    await updateActionsLockfileCommand(context);
+  } catch (error) {
+    vscode.window.showWarningMessage(
+      `Workflows updated, but the actions lockfile sync failed: ${error}`
+    );
+  }
+}
+
+async function updateActionsLockfileCommand(
+  context: vscode.ExtensionContext
+): Promise<void> {
+  if (!lockfilesEnabled()) {
+    return;
+  }
+  const root = getRepositoryRoot();
+  if (!root) {
+    vscode.window.showErrorMessage(
+      "No workspace folder found. Open the repository folder first."
+    );
+    return;
+  }
+
+  const sources = await collectLockfileSources(root);
+  if (sources.length === 0) {
+    vscode.window.showInformationMessage(
+      "No workflow files found under .github/workflows"
+    );
+    return;
+  }
+
+  const lockUri = vscode.Uri.joinPath(root, LOCKFILE_PATH);
+  const existingText = await readTextFile(lockUri);
+
+  let existingParsed: ParsedLockfile | undefined;  if (existingText !== undefined) {
+    try {
+      existingParsed = readLockfile(existingText);
+    } catch (error) {
+      if (!isLockfileError(error)) {
+        throw error;
+      }
+      const regenerate = await vscode.window.showWarningMessage(
+        `The existing actions.lock is invalid: ${error.message}. Regenerate it from the current workflows?`,
+        "Regenerate",
+        "Cancel"
+      );
+      if (regenerate !== "Regenerate") {
+        return;
+      }
+    }
+  }
+
+  const { githubToken } = await getTokenAndSettings(context);
+
+  await vscode.window.withProgress(
+    {
+      location: vscode.ProgressLocation.Notification,
+      title: "Updating Actions Lockfile",
+      cancellable: false,
+    },
+    async () => {
+      try {
+        const githubApi = new GitHubApiService(githubToken);
+        const client = new FetchGitHubClient({ token: githubToken || undefined });
+        const lockfileApi = {
+          ...lockfileApiFromClient(client, githubApi),
+          readLocalActionYml: await createLocalActionYmlReader(root, sources),
+        };
+        const maxDepth = lockfileMaxDepth();
+        const result = existingParsed
+          ? await updateLockfile(existingParsed, sources, lockfileApi, { maxDepth })
+          : await buildLockfile(sources, lockfileApi, { maxDepth });
+
+        if (result.errors.length > 0) {
+          vscode.window
+            .showWarningMessage(
+              `Actions lockfile not written: ${result.errors.length} error(s).`,
+              "Show Errors",
+              "Open Logs"
+            )
+            .then((selection) => {
+              if (selection === "Show Errors") {
+                showErrors(result.errors);
+              } else if (selection === "Open Logs") {
+                showLockfileLogs();
+              }
+            });
+          return;
+        }
+
+        await vscode.workspace.fs.writeFile(
+          lockUri,
+          Buffer.from(result.text, "utf8")
+        );
+
+        const parsed = readLockfile(result.text);
+        let message = `Actions lockfile written: ${parsed.dependencies.size} pin(s) across ${parsed.workflows.size} workflow(s)`;
+        if (result.warnings.length > 0) {
+          message += `, ${result.warnings.length} warning(s)`;
+          vscode.window
+            .showInformationMessage(message, "Show Warnings")
+            .then((selection) => {
+              if (selection === "Show Warnings") {
+                showErrors(result.warnings);
+              }
+            });
+        } else {
+          vscode.window.showInformationMessage(message);
+        }
+      } catch (error) {
+        if (isMaxDepthExceededError(error)) {
+          vscode.window
+            .showErrorMessage(
+              `Actions lockfile not written: composite-action chain exceeded the ` +
+                `depth limit (${error.maxDepth}); unexpanded: ${error.frontierPins.join(", ")}. ` +
+                `If this chain is expected, raise ` +
+                `'github-workflow-updater.lockfileMaxDepth' (currently ${lockfileMaxDepth()}) ` +
+                `in your settings.`,
+              "Open Settings"
+            )
+            .then((selection) => {
+              if (selection === "Open Settings") {
+                vscode.commands.executeCommand(
+                  "workbench.action.openSettings",
+                  "github-workflow-updater.lockfileMaxDepth"
+                );
+              }
+            });
+          return;
+        }
+        vscode.window.showErrorMessage(`Failed to update actions lockfile: ${error}`);
+      }
+    }
+  );
+}
+
+async function verifyActionsLockfileCommand(
+  context: vscode.ExtensionContext
+): Promise<void> {
+  if (!lockfilesEnabled()) {
+    return;
+  }
+  const root = getRepositoryRoot();
+  if (!root) {
+    vscode.window.showErrorMessage(
+      "No workspace folder found. Open the repository folder first."
+    );
+    return;
+  }
+
+  const lockUri = vscode.Uri.joinPath(root, LOCKFILE_PATH);
+  const lockText = await readTextFile(lockUri);
+  if (lockText === undefined) {
+    vscode.window.showInformationMessage(
+      "No actions.lock found. Run 'GitHub Workflow Updater: Update Actions Lockfile' to create one."
+    );
+    return;
+  }
+
+  const sources = await collectLockfileSources(root);
+  const { githubToken } = await getTokenAndSettings(context);
+
+  await vscode.window.withProgress(
+    {
+      location: vscode.ProgressLocation.Notification,
+      title: "Verifying Actions Lockfile",
+      cancellable: false,
+    },
+    async () => {
+      try {
+        const offline = await verifyLockfileCoverage(
+          lockText,
+          sources,
+          await createLocalActionYmlReader(root, sources)
+        );
+        const findings: Array<VerifyLocalFinding | VerifyPinsFinding> = [...offline.coverage];
+
+        if (githubToken) {
+          const online = await verifyLockfilePins(lockText, githubToken);
+          for (const finding of online.pins) {
+            findings.push(finding);
+          }
+        }
+
+        const errors = findings.filter((f) => f.severity === "error");
+        const warnings = findings.filter((f) => f.severity !== "error");
+
+        if (findings.length === 0) {
+          vscode.window.showInformationMessage(
+            "Actions lockfile OK: full coverage" +
+              (githubToken ? ", all pinned commits match their refs" : "")
+          );
+          return;
+        }
+
+        const sections = ["# Actions Lockfile Verification", ""];
+        if (errors.length > 0) {
+          sections.push(`## Errors (${errors.length})`);
+          for (const finding of errors) {
+            sections.push(formatFindingLine(finding));
+          }
+          sections.push("");
+        }
+        if (warnings.length > 0) {
+          sections.push(`## Warnings (${warnings.length})`);
+          for (const finding of warnings) {
+            sections.push(formatFindingLine(finding));
+          }
+          sections.push("");
+        }
+        if (!githubToken) {
+          sections.push(
+            "_Offline mode only: configure a GitHub token to also verify pinned commits against their refs._"
+          );
+        }
+        const content = sections.join("\n");
+        vscode.workspace
+          .openTextDocument({ content, language: "markdown" })
+          .then((doc) => vscode.window.showTextDocument(doc));
+
+        vscode.window.showWarningMessage(
+          `Actions lockfile verification: ${errors.length} error(s), ${warnings.length} warning(s)`
+        );
+      } catch (error) {
+        if (isLockfileError(error)) {
+          vscode.window.showErrorMessage(`Invalid actions.lock: ${error.message}`);
+        } else {
+          vscode.window.showErrorMessage(`Failed to verify actions lockfile: ${error}`);
+        }
+      }
+    }
+  );
+}
+
+function formatFindingLine(finding: { message: string; remediation?: string; workflowPath?: string; pinKey?: string }): string {
+  const where = finding.workflowPath
+    ? ` (${finding.workflowPath})`
+    : finding.pinKey
+      ? ` (${finding.pinKey})`
+      : "";
+  const remediation = finding.remediation ? ` — _${finding.remediation}_` : "";
+  return `- ${finding.message}${where}${remediation}`;
 }
 
 function showUpdateDetails(
@@ -768,6 +1393,8 @@ async function migrateTokenToSecretStorage(
 export {
   getCurrentFolder,
   findWorkflowFiles,
+  isWorkflowFileForFolder,
+  createLocalActionYmlReader,
   processWorkflowContent,
   applyWorkflowUpdates,
 };
