@@ -28,6 +28,20 @@ export class WorkflowParser {
     private static readonly SUB_ACTION_REGEX = /^([^\/]+\/[^\/]+)\/(.+)$/;
     private static readonly SKIP_PINNING_REGEX = /skip-pinning/i;
 
+    /**
+     * Recognize unresolved scaffolding in action references. GitHub's normal
+     * ${{ ... }} expressions are intentionally not included: the lockfile
+     * resolver already classifies those separately.
+     */
+    static isTemplatedUses(uses: string): boolean {
+        const normalized = uses.trim();
+        if (normalized.startsWith('./') || normalized.startsWith('$/') ||
+            normalized.startsWith('docker://') || normalized.includes('${{')) {
+            return false;
+        }
+        return /(?:<[^>]+>|\{\{[^{}]*\}\}|^replace_[^/@\s]*(?:\/|$)|@replace_[^/@\s]*$)/i.test(normalized);
+    }
+
     static parseWorkflow(content: string): WorkflowAction[] {
         const lines = content.split('\n');
         const actions: WorkflowAction[] = [];
@@ -67,6 +81,107 @@ export class WorkflowParser {
         }
 
         return actions;
+    }
+
+    /**
+     * Raw uses: values for lockfile resolution/coverage. Unlike parseWorkflow,
+     * this deliberately includes local actions and other values without @ref;
+     * the lockfile library owns their classification. Walk YAML nodes rather
+     * than regexes so quoting and job-level reusable calls are preserved.
+     */
+    static collectUses(content: string): string[] {
+        const document = yaml.parseDocument(content);
+        const uses: string[] = [];
+        const walk = (node: unknown): void => {
+            if (yaml.isMap(node)) {
+                for (const pair of node.items) {
+                    if (
+                        yaml.isScalar(pair.key) &&
+                        pair.key.value === 'uses' &&
+                        yaml.isScalar(pair.value) &&
+                        typeof pair.value.value === 'string'
+                    ) {
+                        uses.push(pair.value.value);
+                    }
+                    walk(pair.value);
+                }
+            } else if (yaml.isSeq(node)) {
+                for (const item of node.items) walk(item);
+            }
+        };
+        walk(document.contents);
+        return uses;
+    }
+
+    /**
+     * Safe actions/checkout with.path prefixes that provably contain this
+     * same repository. Omitted repository and github.repository are intrinsic
+     * self-checkouts; a literal owner/repo must match currentRepository.
+     * Conflicting checkouts at the same prefix disqualify it (never guess).
+     */
+    static collectSameRepositoryCheckoutPaths(
+        content: string,
+        currentRepository?: string
+    ): string[] {
+        const document = yaml.parseDocument(content);
+        const sameAtPrefix = new Map<string, boolean>();
+        const scalarEntry = (map: yaml.YAMLMap, key: string): string | undefined => {
+            const pair = map.items.find(
+                (candidate) => yaml.isScalar(candidate.key) && candidate.key.value === key
+            );
+            return pair && yaml.isScalar(pair.value) && typeof pair.value.value === 'string'
+                ? pair.value.value
+                : undefined;
+        };
+        const walk = (node: unknown): void => {
+            if (yaml.isMap(node)) {
+                const uses = scalarEntry(node, 'uses')?.trim().toLowerCase();
+                if (uses && /^actions\/checkout@[^/]+$/.test(uses)) {
+                    const withPair = node.items.find(
+                        (candidate) => yaml.isScalar(candidate.key) && candidate.key.value === 'with'
+                    );
+                    const withMap = withPair && yaml.isMap(withPair.value)
+                        ? withPair.value
+                        : undefined;
+                    const rawPath = withMap ? scalarEntry(withMap, 'path') : undefined;
+                    const normalized = rawPath
+                        ?.trim()
+                        .replace(/^\.\//, '')
+                        .replace(/\/+$/, '');
+                    if (
+                        normalized &&
+                        !normalized.includes('\\') &&
+                        !normalized.includes('\0') &&
+                        normalized.split('/').every((part) => part !== '' && part !== '.' && part !== '..')
+                    ) {
+                        const rawRepository = withMap
+                        ? scalarEntry(withMap, 'repository')?.trim()
+                        : undefined;
+                        const selfExpression = rawRepository !== undefined &&
+                            /^\$\{\{\s*github\.repository\s*\}\}$/i.test(rawRepository);
+                        const same =
+                            rawRepository === undefined ||
+                            selfExpression ||
+                            (currentRepository !== undefined &&
+                                rawRepository.toLowerCase() === currentRepository.toLowerCase());
+                        // Once any checkout at this prefix is external or
+                        // indeterminate, no manifest may be remapped through it.
+                        sameAtPrefix.set(
+                            normalized,
+                            same && (sameAtPrefix.get(normalized) ?? true)
+                        );
+                    }
+                }
+                for (const pair of node.items) walk(pair.value);
+            } else if (yaml.isSeq(node)) {
+                for (const item of node.items) walk(item);
+            }
+        };
+        walk(document.contents);
+        return [...sameAtPrefix]
+            .filter(([, same]) => same)
+            .map(([prefix]) => prefix)
+            .sort();
     }
 
     static updateActionLine(
