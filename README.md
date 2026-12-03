@@ -17,10 +17,10 @@ A VS Code extension that automatically pins GitHub Actions to specific commits f
 
 - **Update Actions Lockfile** — regenerate `.github/workflows/actions.lock` (the
   format of GitHub's [`gh actions-lock`](https://gh.io/actions-lockfile) CLI,
-  schema `v0.0.3`) from workflows directly under `.github/workflows/`, resolving every
-  `uses:` ref against GitHub and recording commit digests, symbolic refs, and
-  owner/repository IDs. Action manifests and other YAML elsewhere under `.github/`
-  are not treated as workflow entry points
+  schema `v0.0.3`) from workflows found recursively under the selected repository
+  root, including deeply nested subdirectories, resolving every `uses:` ref against
+  GitHub and recording commit digests, symbolic refs, and owner/repository IDs.
+  Valid YAML without workflow `jobs:` is treated as non-workflow content
 - **Verify Actions Lockfile** — offline coverage check (no token), or with a
   token: also verify every recorded commit still matches its ref and flag moved
   tags, mismatched digests, and repository transfers
@@ -58,11 +58,13 @@ Click <cursor:extension/OWASP.Github-Workflow-Updater-Extension>
 
 1. Open the Command Palette (`Ctrl+Shift+P` / `Cmd+Shift+P`)
 2. Run `GitHub Workflow Updater: Update All Workflows in Current Folder`
-3. The extension scans direct `.yml` and `.yaml` children of `.github/workflows`, updates any actions that need pinning, and saves the changed files
+3. The extension recursively scans all `.yml` and `.yaml` files at any depth under the directory of the currently active file (or the selected folder), updates any actions that need pinning, and saves the changed files
 
 You can also right-click any folder in the Explorer and select **Update All Workflows in Current Folder**.
-Composite `action.yml` manifests, Dependabot/actionlint configuration, and other YAML
-outside `.github/workflows` are ignored rather than reported as invalid workflows.
+Every YAML descendant is inspected, but valid YAML documents without workflow `jobs:`—such
+as composite `action.yml` manifests, Dependabot/actionlint configuration, and unrelated
+configuration—are skipped rather than reported as invalid workflows. YAML syntax errors are
+still reported per file.
 
 > Note: The command processes every workflow file and continues if one fails. A summary notification shows how many actions were updated, skipped, or errored.
 
@@ -98,9 +100,10 @@ to exact commits even when your `uses:` lines name tags or branches.
 **Workflow integration:** with `github-workflow-updater.lockfilesEnabled` and
 `github-workflow-updater.updateLockfileWithWorkflows` enabled (both default `true`),
 *Update All Workflows in Current Folder* automatically creates or refreshes the lockfile
-after every completed non-empty workflow scan — even when all pins were already current.
-Single-file updates create or refresh it after changing a workflow. Cancellation or an
-empty workflow scan does not create one; a lockfile failure never breaks the update.
+after every completed scan that inspected at least one valid workflow — even when all pins
+were already current. Single-file updates create or refresh it after changing a workflow.
+Cancellation, an empty scan, or a scan containing only non-workflow YAML does not create one;
+a lockfile failure never breaks the update.
 
 **Local `./` composites are expanded per workflow:** the extension reads each local
 `action.yml`/`action.yaml` (including nested local composites, with cycle detection and the

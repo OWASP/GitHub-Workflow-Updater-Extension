@@ -463,45 +463,24 @@ function getCurrentFolder(uri?: vscode.Uri): vscode.Uri | undefined {
   return undefined;
 }
 
-/**
- * GitHub only treats direct YAML children of .github/workflows as workflow
- * entry points. Keep discovery rooted there even when the command is invoked
- * on the repository root; scanning every YAML file mistakes action manifests,
- * Dependabot config, actionlint config, and unrelated tool config for workflows.
- */
-function workflowSearchPrefix(folderPath: string): string {
-  const normalized = folderPath.replace(/\\/g, "/").replace(/\/+$/, "");
-  if (normalized.endsWith("/.github/workflows")) {
-    return "";
-  }
-  if (normalized.endsWith("/.github")) {
-    return "workflows/";
-  }
-  return ".github/workflows/";
-}
-
+/** All nested YAML descendants are candidates; content validation below
+ * distinguishes workflows from action manifests and unrelated YAML. */
 function isWorkflowFileForFolder(folderPath: string, filePath: string): boolean {
   const relative = path
     .relative(folderPath, filePath)
     .split(path.sep)
     .join("/");
-  const prefix = workflowSearchPrefix(folderPath);
-  if (!relative.startsWith(prefix)) {
-    return false;
-  }
-  const workflowRelativePath = relative.slice(prefix.length);
   return (
-    workflowRelativePath.length > 0 &&
-    !workflowRelativePath.includes("/") &&
-    /\.(yml|yaml)$/i.test(workflowRelativePath)
+    relative.length > 0 &&
+    relative !== ".." &&
+    !relative.startsWith("../") &&
+    !path.isAbsolute(relative) &&
+    /\.(yml|yaml)$/i.test(relative)
   );
 }
 
 function findWorkflowFiles(folder: vscode.Uri): vscode.RelativePattern {
-  return new vscode.RelativePattern(
-    folder,
-    `${workflowSearchPrefix(folder.fsPath)}*.{yml,yaml}`
-  );
+  return new vscode.RelativePattern(folder, "**/*.{yml,yaml}");
 }
 
 async function updateAllWorkflowsInCurrentFolder(
@@ -564,6 +543,7 @@ async function updateAllWorkflowsInCurrentFolder(
     async (progress, token) => {
       const githubApi = new GitHubApiService(githubToken);
 
+      let workflowFilesScanned = 0;
       let totalUpdatedFiles = 0;
       let totalUpdatedActions = 0;
       let totalCooldownSkips = 0;
@@ -590,11 +570,18 @@ async function updateAllWorkflowsInCurrentFolder(
 
           const validation = WorkflowParser.validateWorkflowSyntax(content);
           if (!validation.valid) {
-            allErrors.push(
-              `${file.fsPath}: Invalid workflow syntax - ${validation.error}`
-            );
+            // Recursive discovery also encounters action manifests and tool
+            // configuration. Those aren't malformed workflows; skip them
+            // without recreating an error wall. Actual YAML failures remain
+            // visible and diagnosable.
+            if (validation.error !== "No jobs found in workflow") {
+              allErrors.push(
+                `${file.fsPath}: Invalid workflow syntax - ${validation.error}`
+              );
+            }
             continue;
           }
+          workflowFilesScanned++;
 
           const result = await processWorkflowContent(
             content,
@@ -636,8 +623,9 @@ async function updateAllWorkflowsInCurrentFolder(
 
       // Update All is an explicit repository-maintenance action: create or
       // refresh the lockfile after a completed scan even when every pin was
-      // already current. Do not create one for an empty scan or a cancelled run.
-      if (!token.isCancellationRequested) {
+      // already current. Do not create one when every YAML candidate turned out
+      // to be non-workflow content (or no files existed), or after cancellation.
+      if (!token.isCancellationRequested && workflowFilesScanned > 0) {
         await syncLockfileAfterWorkflowUpdate(context);
       }
 
@@ -907,15 +895,16 @@ async function createLocalActionYmlReader(
 async function collectLockfileSources(
   root: vscode.Uri
 ): Promise<WorkflowSource[]> {
-  const workflowsDirUri = vscode.Uri.joinPath(root, ".github", "workflows");
-  const pattern = new vscode.RelativePattern(workflowsDirUri, "*.{yml,yaml}");
-  const files = (await vscode.workspace.findFiles(pattern, null)).filter(
+  const files = (await vscode.workspace.findFiles(findWorkflowFiles(root), null)).filter(
     (file) => isWorkflowFileForFolder(root.fsPath, file.fsPath)
   );
   const sources: WorkflowSource[] = [];
   for (const file of files) {
     const content = await readTextFile(file);
-    if (content === undefined) {
+    if (
+      content === undefined ||
+      !WorkflowParser.validateWorkflowSyntax(content).valid
+    ) {
       continue;
     }
     const relative = path.relative(root.fsPath, file.fsPath).split(path.sep).join("/");
@@ -986,7 +975,7 @@ async function updateActionsLockfileCommand(
   const sources = await collectLockfileSources(root);
   if (sources.length === 0) {
     vscode.window.showInformationMessage(
-      "No workflow files found under .github/workflows"
+      "No valid workflow files found in the selected folder"
     );
     return;
   }
@@ -1394,6 +1383,7 @@ export {
   getCurrentFolder,
   findWorkflowFiles,
   isWorkflowFileForFolder,
+  collectLockfileSources,
   createLocalActionYmlReader,
   processWorkflowContent,
   applyWorkflowUpdates,

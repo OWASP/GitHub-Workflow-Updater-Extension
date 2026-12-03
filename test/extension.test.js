@@ -303,30 +303,55 @@ test("getCurrentFolder falls back to first workspace folder", () => {
   assert.equal(folder.fsPath, "/repo");
 });
 
-test("findWorkflowFiles searches only real workflow entry points", () => {
+test("findWorkflowFiles recursively searches all YAML under the selected folder", () => {
   const { mockVscode } = createMockVscode();
   const extension = loadExtension(mockVscode);
 
   const root = mockVscode.Uri.file("/repo");
   const rootPattern = extension.findWorkflowFiles(root);
   assert.equal(rootPattern.base, "/repo");
-  assert.equal(rootPattern.pattern, ".github/workflows/*.{yml,yaml}");
+  assert.equal(rootPattern.pattern, "**/*.{yml,yaml}");
 
   const workflows = mockVscode.Uri.file("/repo/.github/workflows");
   const workflowsPattern = extension.findWorkflowFiles(workflows);
   assert.equal(workflowsPattern.base, "/repo/.github/workflows");
-  assert.equal(workflowsPattern.pattern, "*.{yml,yaml}");
+  assert.equal(workflowsPattern.pattern, "**/*.{yml,yaml}");
 
   const github = mockVscode.Uri.file("/repo/.github");
   assert.equal(
     extension.findWorkflowFiles(github).pattern,
-    "workflows/*.{yml,yaml}"
+    "**/*.{yml,yaml}"
   );
 });
 
-test("workflow discovery excludes action manifests and other GitHub YAML", () => {
+test("nested YAML candidates stay inside the selected folder", () => {
   const { mockVscode } = createMockVscode();
   const extension = loadExtension(mockVscode);
+  const root = "/repo";
+  const nested = "teams/platform/nested/deeply/workflows/deploy.yaml";
+
+  assert.equal(
+    extension.isWorkflowFileForFolder(root, path.join(root, nested)),
+    true
+  );
+  assert.equal(
+    extension.isWorkflowFileForFolder(
+      path.join(root, "teams"),
+      path.join(root, nested)
+    ),
+    true
+  );
+  assert.equal(
+    extension.isWorkflowFileForFolder(root, path.join(root, "notes.md")),
+    false
+  );
+  assert.equal(
+    extension.isWorkflowFileForFolder(root, "/outside/another-repo/ci.yml"),
+    false
+  );
+});
+
+test("updateAllWorkflows recurses and skips non-workflow YAML without errors", async () => {
   const root = "/Users/richard/src/monorepo";
   const decoys = [
     ".github/dependabot.yml",
@@ -349,28 +374,72 @@ test("workflow discovery excludes action manifests and other GitHub YAML", () =>
     ".github/actions/collect-agent-logs/action.yml",
     ".github/workflows/nested/config.yml",
   ];
+  const nestedWorkflow = path.join(
+    root,
+    "teams/review/nested/workflows/deep-ci.yaml"
+  );
+  const allPaths = [...decoys.map((decoy) => path.join(root, decoy)), nestedWorkflow];
+  const documents = new Map(
+    allPaths.map((filePath) => [
+      filePath,
+      filePath === nestedWorkflow
+        ? "jobs:\n  test:\n    steps: []\n"
+        : "name: not-a-workflow\nruns:\n  using: composite\n  steps: []\n",
+    ])
+  );
+  const {
+    mockVscode,
+    registeredCommands,
+    openedDocuments,
+    savedDocuments,
+    messages,
+    setConfiguration,
+  } = createMockVscode({
+    documents,
+    findFilesResult: allPaths.map((fsPath) => ({ fsPath })),
+  });
+  setConfiguration({ suppressTokenWarning: true, lockfilesEnabled: false });
+  const extension = loadExtension(mockVscode, {
+    GitHubApiService: class {},
+  });
+  extension.activate({ subscriptions: [], secrets: { get: async () => "" } });
+  const command = registeredCommands.find(
+    ({ commandId }) => commandId === "github-workflow-updater.updateAllWorkflows"
+  );
+  assert.ok(command);
 
-  for (const decoy of decoys) {
-    assert.equal(
-      extension.isWorkflowFileForFolder(root, path.join(root, decoy)),
-      false,
-      decoy
-    );
-  }
-  assert.equal(
-    extension.isWorkflowFileForFolder(
-      root,
-      path.join(root, ".github/workflows/ci.yml")
-    ),
-    true
-  );
-  assert.equal(
-    extension.isWorkflowFileForFolder(
-      path.join(root, ".github/workflows"),
-      path.join(root, ".github/workflows/reusable.yaml")
-    ),
-    true
-  );
+  await command.callback(mockVscode.Uri.file(root));
+
+  assert.equal(openedDocuments.length, allPaths.length, "every nested YAML is inspected");
+  assert.ok(openedDocuments.some(({ fsPath }) => fsPath === nestedWorkflow));
+  assert.equal(savedDocuments.length, 0, "the no-op workflow is not saved");
+  assert.deepEqual(messages.filter(({ type }) => type === "error"), []);
+  assert.deepEqual(messages.filter(({ type }) => type === "warning"), [],
+    "jobless action/config YAML must not create an error wall");
+  assert.ok(messages.some(({ type, message }) =>
+    type === "info" && message.includes("No actions needed updating")));
+});
+
+test("collectLockfileSources includes deeply nested workflows and filters non-workflow YAML", async () => {
+  const root = "/repo";
+  const direct = ".github/workflows/reusable.yml";
+  const nested = "teams/nested/deeply/workflows/deploy.yaml";
+  const decoy = ".github/actions/build/action.yml";
+  const documents = new Map([
+    [path.join(root, direct), "jobs:\n  reusable:\n    steps: []\n"],
+    [path.join(root, nested), "jobs:\n  deploy:\n    steps: []\n"],
+    [path.join(root, decoy), "runs:\n  using: composite\n  steps: []\n"],
+  ]);
+  const { mockVscode } = createMockVscode({
+    documents,
+    findFilesResult: [...documents.keys()].map((fsPath) => ({ fsPath })),
+  });
+  const extension = loadExtension(mockVscode);
+
+  const sources = await extension.collectLockfileSources(mockVscode.Uri.file(root));
+
+  assert.deepEqual(sources.map(({ path: sourcePath }) => sourcePath), [direct, nested]);
+  assert.ok(sources.every(({ content }) => content.includes("jobs:")));
 });
 
 test("processWorkflowContent returns updates for outdated actions", async () => {
