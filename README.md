@@ -64,7 +64,11 @@ You can also right-click any folder in the Explorer and select **Update All Work
 Every YAML descendant is inspected, but valid YAML documents without workflow `jobs:`—such
 as composite `action.yml` manifests, Dependabot/actionlint configuration, and unrelated
 configuration—are skipped rather than reported as invalid workflows. YAML syntax errors are
-still reported per file.
+still reported per file. Package-manager dependency trees and VCS control directories are
+excluded from discovery because their workflows use a different repository root. Workflow
+templates with unresolved action-reference placeholders are left unchanged rather than being
+sent to GitHub as though they were deployable references; such templates are also omitted
+from lockfile generation.
 
 > Note: The command processes every workflow file and continues if one fails. A summary notification shows how many actions were updated, skipped, or errored.
 

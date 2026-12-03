@@ -21,6 +21,16 @@ function getActionByLine(actions, lineNumber) {
   return action;
 }
 
+test("unresolved action templates are distinguished from ordinary references", () => {
+  assert.equal(WorkflowParser.isTemplatedUses("example/tool@replace_revision"), true);
+  assert.equal(WorkflowParser.isTemplatedUses("other/tool@<revision>"), true);
+  assert.equal(WorkflowParser.isTemplatedUses("third/tool@{{ revision }}"), true);
+  assert.equal(WorkflowParser.isTemplatedUses("example/tool@stable"), false);
+  assert.equal(WorkflowParser.isTemplatedUses("example/tool@${{ github.ref }}"), false);
+  assert.equal(WorkflowParser.isTemplatedUses("example/replace_tool@stable"), false);
+  assert.equal(WorkflowParser.isTemplatedUses("./replace_tool"), false);
+});
+
 test("test-workflow fixture parses as a valid workflow", () => {
   const validation = WorkflowParser.validateWorkflowSyntax(fixtureContent);
 

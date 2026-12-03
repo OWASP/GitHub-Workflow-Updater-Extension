@@ -326,7 +326,12 @@ async function processWorkflowContent(
   cooldownHours: number,
   token?: vscode.CancellationToken
 ): Promise<ProcessResult> {
-  const actions = WorkflowParser.parseWorkflow(content);
+  const actions = WorkflowParser.parseWorkflow(content).filter(
+    (action) =>
+      !WorkflowParser.isTemplatedUses(
+        `${action.fullPath}@${action.currentRef}`
+      )
+  );
   const result: ProcessResult = {
     updates: [],
     errors: [],
@@ -463,8 +468,12 @@ function getCurrentFolder(uri?: vscode.Uri): vscode.Uri | undefined {
   return undefined;
 }
 
-/** All nested YAML descendants are candidates; content validation below
- * distinguishes workflows from action manifests and unrelated YAML. */
+/** Dependency/VCS trees can contain complete upstream workflow repositories;
+ * their local actions are not rooted in the active workspace. */
+const WORKFLOW_SEARCH_EXCLUDE = "**/{node_modules,bower_components,.git}/**";
+
+/** All ordinary nested YAML descendants are candidates; content validation
+ * below distinguishes workflows from manifests and unrelated YAML. */
 function isWorkflowFileForFolder(folderPath: string, filePath: string): boolean {
   const relative = path
     .relative(folderPath, filePath)
@@ -475,6 +484,8 @@ function isWorkflowFileForFolder(folderPath: string, filePath: string): boolean 
     relative !== ".." &&
     !relative.startsWith("../") &&
     !path.isAbsolute(relative) &&
+    !/(?:^|\/)\.(?:git)(?:\/|$)/i.test(relative) &&
+    !/(?:^|\/)(?:node_modules|bower_components)(?:\/|$)/i.test(relative) &&
     /\.(yml|yaml)$/i.test(relative)
   );
 }
@@ -522,7 +533,10 @@ async function updateAllWorkflowsInCurrentFolder(
   }
 
   const files = (
-    await vscode.workspace.findFiles(findWorkflowFiles(currentFolder))
+    await vscode.workspace.findFiles(
+      findWorkflowFiles(currentFolder),
+      WORKFLOW_SEARCH_EXCLUDE
+    )
   ).filter((file) =>
     isWorkflowFileForFolder(currentFolder.fsPath, file.fsPath)
   );
@@ -895,7 +909,12 @@ async function createLocalActionYmlReader(
 async function collectLockfileSources(
   root: vscode.Uri
 ): Promise<WorkflowSource[]> {
-  const files = (await vscode.workspace.findFiles(findWorkflowFiles(root), null)).filter(
+  const files = (
+    await vscode.workspace.findFiles(
+      findWorkflowFiles(root),
+      WORKFLOW_SEARCH_EXCLUDE
+    )
+  ).filter(
     (file) => isWorkflowFileForFolder(root.fsPath, file.fsPath)
   );
   const sources: WorkflowSource[] = [];
@@ -905,6 +924,10 @@ async function collectLockfileSources(
       content === undefined ||
       !WorkflowParser.validateWorkflowSyntax(content).valid
     ) {
+      continue;
+    }
+    if (WorkflowParser.collectUses(content).some(WorkflowParser.isTemplatedUses)) {
+      lockfileLog(`SKIPPED template=${file.fsPath} reason=unresolved-template-reference`);
       continue;
     }
     const relative = path.relative(root.fsPath, file.fsPath).split(path.sep).join("/");

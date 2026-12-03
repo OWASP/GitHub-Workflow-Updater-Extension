@@ -12,6 +12,7 @@ function createMockVscode(options = {}) {
   const workspaceFolders = options.workspaceFolders || [];
   const replacements = [];
   const openedDocuments = [];
+  const findFilesCalls = [];
   const savedDocuments = [];
   const writtenFiles = [];
   const messages = [];
@@ -164,7 +165,8 @@ function createMockVscode(options = {}) {
         }
         throw new Error(`Document not found: ${uri.fsPath}`);
       },
-      async findFiles(pattern) {
+      async findFiles(pattern, exclude) {
+        findFilesCalls.push({ pattern, exclude });
         return options.findFilesResult || [];
       },
       fs: {
@@ -197,6 +199,7 @@ function createMockVscode(options = {}) {
     registeredCommands,
     replacements,
     openedDocuments,
+    findFilesCalls,
     savedDocuments,
     writtenFiles,
     messages,
@@ -349,6 +352,17 @@ test("nested YAML candidates stay inside the selected folder", () => {
     extension.isWorkflowFileForFolder(root, "/outside/another-repo/ci.yml"),
     false
   );
+  for (const ignored of [
+    "node_modules/package/.github/workflows/dependency.yml",
+    "nested/bower_components/library/workflow.yaml",
+    ".git/embedded-repository/.github/workflows/ci.yml",
+  ]) {
+    assert.equal(
+      extension.isWorkflowFileForFolder(root, path.join(root, ignored)),
+      false,
+      "dependency and VCS trees are never local-workspace workflows"
+    );
+  }
 });
 
 test("updateAllWorkflows recurses and skips non-workflow YAML without errors", async () => {
@@ -425,12 +439,14 @@ test("collectLockfileSources includes deeply nested workflows and filters non-wo
   const direct = ".github/workflows/reusable.yml";
   const nested = "teams/nested/deeply/workflows/deploy.yaml";
   const decoy = ".github/actions/build/action.yml";
+  const template = "scaffolding/generated-workflow.yaml";
   const documents = new Map([
     [path.join(root, direct), "jobs:\n  reusable:\n    steps: []\n"],
     [path.join(root, nested), "jobs:\n  deploy:\n    steps: []\n"],
     [path.join(root, decoy), "runs:\n  using: composite\n  steps: []\n"],
+    [path.join(root, template), "jobs:\n  build:\n    steps:\n      - uses: example/tool@replace_revision\n"],
   ]);
-  const { mockVscode } = createMockVscode({
+  const { mockVscode, findFilesCalls } = createMockVscode({
     documents,
     findFilesResult: [...documents.keys()].map((fsPath) => ({ fsPath })),
   });
@@ -440,6 +456,8 @@ test("collectLockfileSources includes deeply nested workflows and filters non-wo
 
   assert.deepEqual(sources.map(({ path: sourcePath }) => sourcePath), [direct, nested]);
   assert.ok(sources.every(({ content }) => content.includes("jobs:")));
+  assert.match(findFilesCalls[0].exclude, /node_modules/);
+  assert.match(findFilesCalls[0].exclude, /\.git/);
 });
 
 test("processWorkflowContent returns updates for outdated actions", async () => {
@@ -479,6 +497,29 @@ test("processWorkflowContent returns updates for outdated actions", async () => 
       "@11bd71901bbe5b1630ceea73d27597364c9af683"
     )
   );
+});
+
+test("processWorkflowContent ignores unresolved template references without network calls", async () => {
+  const { mockVscode } = createMockVscode();
+  const extension = loadExtension(mockVscode);
+  let apiCalls = 0;
+  const result = await extension.processWorkflowContent(
+    [
+      "jobs:",
+      "  scaffold:",
+      "    steps:",
+      "      - uses: example/tool@replace_revision",
+      "      - uses: other/tool@<revision>",
+      "      - uses: third/tool@{{ revision }}",
+    ].join("\n"),
+    { async getLatestActionVersion() { apiCalls++; throw new Error("unexpected lookup"); } },
+    undefined,
+    0
+  );
+
+  assert.equal(apiCalls, 0);
+  assert.equal(result.actionsFound, 0);
+  assert.deepEqual(result.errors, []);
 });
 
 test("processWorkflowContent skips already-pinned actions", async () => {

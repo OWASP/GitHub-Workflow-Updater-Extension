@@ -28,6 +28,20 @@ export class WorkflowParser {
     private static readonly SUB_ACTION_REGEX = /^([^\/]+\/[^\/]+)\/(.+)$/;
     private static readonly SKIP_PINNING_REGEX = /skip-pinning/i;
 
+    /**
+     * Recognize unresolved scaffolding in action references. GitHub's normal
+     * ${{ ... }} expressions are intentionally not included: the lockfile
+     * resolver already classifies those separately.
+     */
+    static isTemplatedUses(uses: string): boolean {
+        const normalized = uses.trim();
+        if (normalized.startsWith('./') || normalized.startsWith('$/') ||
+            normalized.startsWith('docker://') || normalized.includes('${{')) {
+            return false;
+        }
+        return /(?:<[^>]+>|\{\{[^{}]*\}\}|^replace_[^/@\s]*(?:\/|$)|@replace_[^/@\s]*$)/i.test(normalized);
+    }
+
     static parseWorkflow(content: string): WorkflowAction[] {
         const lines = content.split('\n');
         const actions: WorkflowAction[] = [];
