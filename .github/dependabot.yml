@@ -11,3 +11,9 @@ updates:
       interval: "weekly"
     cooldown: 
       default-days: 5 # Make dependency attacks less likely to succeed
+    # Group routine bump churn into one review instead of a PR per package;
+    # major bumps stay separate so breaking changes get their own review.
+    groups:
+      patch-and-minor:
+        update-types: ["patch", "minor"]
+    open-pull-requests-limit: 5
