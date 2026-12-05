@@ -31,6 +31,26 @@ test("unresolved action templates are distinguished from ordinary references", (
   assert.equal(WorkflowParser.isTemplatedUses("./replace_tool"), false);
 });
 
+test("#skip-pinning must lead the comment; mid-sentence mentions do not suppress updates", () => {
+  const content = [
+    "jobs:",
+    "  build:",
+    "    steps:",
+    "      - uses: example/tool@v1 # skip-pinning",
+    "      - uses: example/tool@v1 # skip-pinning: reason here",
+    "      - uses: example/tool@v1 # we do NOT skip-pinning this one",
+  ].join("\n");
+  const actions = WorkflowParser.parseWorkflow(content);
+
+  assert.equal(actions[0].hasSkipPinning, true, "leading directive is honored");
+  assert.equal(actions[1].hasSkipPinning, true, "directive with trailing reason is honored");
+  assert.equal(
+    actions[2].hasSkipPinning,
+    false,
+    "a sentence merely containing the word must not suppress updates"
+  );
+});
+
 test("test-workflow fixture parses as a valid workflow", () => {
   const validation = WorkflowParser.validateWorkflowSyntax(fixtureContent);
 

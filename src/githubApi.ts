@@ -124,12 +124,17 @@ export class GitHubApiService {
                     for (const tag of validTags) {
                         const commitDate = await this.getCommitDate(repository, tag.commit.sha);
                         if (commitDate === null) {
+                            // Release date unknown: the soak period cannot be
+                            // certified for this candidate. Skip it the same
+                            // way as "too new" instead of silently defeating
+                            // the cooldown.
                             return {
                                 currentVersion: '',
                                 latestVersion: tag.name,
                                 latestCommit: tag.commit.sha,
                                 repository,
-                                publishedAt: null
+                                publishedAt: null,
+                                withinCooldown: true
                             };
                         }
                         if (commitDate <= cutoffDate) {
@@ -171,12 +176,16 @@ export class GitHubApiService {
                     for (const tag of tags) {
                         const commitDate = await this.getCommitDate(repository, tag.commit.sha);
                         if (commitDate === null) {
+                            // Same as the semver-tag path above: an unknown
+                            // release date must not silently defeat the
+                            // cooldown.
                             return {
                                 currentVersion: '',
                                 latestVersion: tag.name,
                                 latestCommit: tag.commit.sha,
                                 repository,
-                                publishedAt: null
+                                publishedAt: null,
+                                withinCooldown: true
                             };
                         }
                         if (commitDate <= cutoffDate) {

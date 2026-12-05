@@ -4,6 +4,14 @@ on:
   push:
     branches:
       - main
+    # Docs/asset-only pushes skip the pipeline: nothing they change is
+    # executed or packaged. (.github/workflows/** stays in scope — the
+    # repo dogfoods its own workflow pinning.)
+    paths-ignore:
+      - "**.md"
+      - "LICENSE"
+      - "logo.*"
+      - ".gitignore"
 
 permissions:
   contents: read

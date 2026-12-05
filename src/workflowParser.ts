@@ -26,7 +26,7 @@ export class WorkflowParser {
     private static readonly ACTION_REGEX = /^(\s*)(?:-\s+)?uses:\s+([^@\s]+)@([^\s#]+)(?:\s*#\s*(.*))?$/;
     private static readonly REUSABLE_WORKFLOW_REGEX = /^([^\/]+\/[^\/]+)\/\.github\/workflows\/.*$/;
     private static readonly SUB_ACTION_REGEX = /^([^\/]+\/[^\/]+)\/(.+)$/;
-    private static readonly SKIP_PINNING_REGEX = /skip-pinning/i;
+    private static readonly SKIP_PINNING_REGEX = /^skip-pinning\b/i;
 
     /**
      * Recognize unresolved scaffolding in action references. GitHub's normal

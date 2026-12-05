@@ -26,11 +26,25 @@ jobs:
         run: npm ci
       - name: Run Tests
         run: npm run pretest && npm test
+      - name: Verify the release tag is a version
+        run: |
+          tag="${{ github.ref_name }}"
+          if ! printf '%s' "$tag" | grep -Eq '^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "release tag '$tag' is not a release version (expected N.N.N); refusing to publish" >&2
+            exit 1
+          fi
       - name: Set package.json version
         run: npm version ${{github.ref_name}} --no-git-tag-version
       - name: Create Changelog
         run: |
-          git log $(git describe --tags --abbrev=0)..HEAD --oneline > CHANGELOG.txt
+          prev="$(git describe --tags --abbrev=0 2>/dev/null || true)"
+          if [ -n "$prev" ]; then
+            git log "${prev}..HEAD" --oneline > CHANGELOG.txt
+          else
+            # First release (no earlier tag): full history instead of a
+            # fatal "No names found, cannot describe".
+            git log --oneline > CHANGELOG.txt
+          fi
           cat CHANGELOG.txt
       - name: Set OpenVSX identity
         run: node scripts/patch-package-json.js publisher=OWASP-github-workflow-updater
