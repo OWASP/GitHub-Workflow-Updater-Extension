@@ -562,6 +562,7 @@ async function updateAllWorkflowsInCurrentFolder(
       let totalUpdatedActions = 0;
       let totalCooldownSkips = 0;
       let totalSkipPinning = 0;
+      let totalNotWorkflowLike = 0;
       const allErrors: string[] = [];
       const allUpdates: UpdateResult[] = [];
       const allCooldownSkips: CooldownSkip[] = [];
@@ -593,6 +594,13 @@ async function updateAllWorkflowsInCurrentFolder(
                 `${file.fsPath}: Invalid workflow syntax - ${validation.error}`
               );
             }
+            continue;
+          }
+          // Batch counterpart of the single-file gate: unrelated YAML that
+          // happens to parse with a jobs: key must never be silently
+          // rewritten just because one of its lines resembles a uses: pin.
+          if (!isLikelyWorkflowFile(content)) {
+            totalNotWorkflowLike++;
             continue;
           }
           workflowFilesScanned++;
@@ -670,6 +678,9 @@ async function updateAllWorkflowsInCurrentFolder(
       }
       if (totalSkipPinning > 0) {
         message += `, ${totalSkipPinning} skipped by #skip-pinning`;
+      }
+      if (totalNotWorkflowLike > 0) {
+        message += `, ${totalNotWorkflowLike} skipped as non-workflow YAML`;
       }
 
       vscode.window

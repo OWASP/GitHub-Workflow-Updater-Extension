@@ -216,7 +216,7 @@ test("getLatestActionVersion returns tag with null publishedAt when no cooldown"
   assert.equal(result.publishedAt, null);
 });
 
-test("getLatestActionVersion proceeds with tag when commit date fetch fails", async () => {
+test("getLatestActionVersion skips to cooldown when the tag commit-date fetch fails", async () => {
   const api = createMockApi([
     [],
     [{ name: "v1.2.3", commit: { sha: "tagsha" } }],
@@ -225,6 +225,20 @@ test("getLatestActionVersion proceeds with tag when commit date fetch fails", as
 
   const cutoff = hoursAgo(24);
   const result = await api.getLatestActionVersion("owner/repo", cutoff);
+
+  assert.equal(result.latestVersion, "v1.2.3");
+  assert.equal(result.latestCommit, "tagsha");
+  assert.equal(result.withinCooldown, true);
+  assert.equal(result.publishedAt, null);
+});
+
+test("getLatestActionVersion without cooldown still proceeds when the tag commit-date fetch fails", async () => {
+  const api = createMockApi([
+    [],
+    [{ name: "v1.2.3", commit: { sha: "tagsha" } }],
+  ]);
+
+  const result = await api.getLatestActionVersion("owner/repo");
 
   assert.equal(result.latestVersion, "v1.2.3");
   assert.equal(result.latestCommit, "tagsha");

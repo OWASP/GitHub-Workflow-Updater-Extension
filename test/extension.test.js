@@ -434,6 +434,63 @@ test("updateAllWorkflows recurses and skips non-workflow YAML without errors", a
     type === "info" && message.includes("No actions needed updating")));
 });
 
+test("updateAllWorkflows skips jobs-only YAML as non-workflow content during batch", async () => {
+  const workflowContent = [
+    "jobs:",
+    "  test:",
+    "    steps:",
+    "      - uses: actions/checkout@v4",
+  ].join("\n");
+  const jobsOnlyContent = [
+    "jobs:",
+    "  shell-only:",
+    "    steps:",
+    "      - run: echo hi",
+  ].join("\n");
+  const workflowPath = "/repo/.github/workflows/ci.yml";
+  const jobsOnlyPath = "/repo/tools/legacy-pipeline.yaml";
+  const documents = new Map([
+    [workflowPath, workflowContent],
+    [jobsOnlyPath, jobsOnlyContent],
+  ]);
+  const { mockVscode, registeredCommands, savedDocuments, messages } =
+    createMockVscode({
+      documents,
+      findFilesResult: [{ fsPath: workflowPath }, { fsPath: jobsOnlyPath }],
+    });
+  mockVscode.workspace.getConfiguration().update("suppressTokenWarning", true);
+  const mockGithubApi = {
+    GitHubApiService: class {
+      async getLatestActionVersion() {
+        return {
+          latestVersion: "v4.2.2",
+          latestCommit: "11bd71901bbe5b1630ceea73d27597364c9af683",
+          publishedAt: new Date("2024-01-01"),
+        };
+      }
+    },
+  };
+  const extension = loadExtension(mockVscode, mockGithubApi);
+  extension.activate({ subscriptions: [], secrets: { get: async () => "" } });
+  const command = registeredCommands.find(
+    ({ commandId }) => commandId === "github-workflow-updater.updateAllWorkflows"
+  );
+  assert.ok(command);
+
+  await command.callback(mockVscode.Uri.file("/repo"));
+
+  assert.equal(savedDocuments.length, 1, "only the real workflow is rewritten");
+  assert.equal(savedDocuments[0].uri.fsPath, workflowPath);
+  const infoMessage = messages.find(
+    (m) => m.type === "info" && m.message.includes("Updated")
+  );
+  assert.ok(infoMessage);
+  assert.ok(
+    infoMessage.message.includes("1 skipped as non-workflow YAML"),
+    `summary should mention the skipped file, got: ${infoMessage.message}`
+  );
+});
+
 test("collectLockfileSources includes deeply nested workflows and filters non-workflow YAML", async () => {
   const root = "/repo";
   const direct = ".github/workflows/reusable.yml";
