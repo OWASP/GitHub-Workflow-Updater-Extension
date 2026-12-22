@@ -139,15 +139,15 @@
     "test": "node --test test/*.test.js"
   },
   "devDependencies": {
-    "@rollup/plugin-commonjs": "^29.0.3",
-    "@rollup/plugin-node-resolve": "^16.0.3",
-    "@rollup/plugin-terser": "^1.0.2",
+    "@rollup/plugin-commonjs": "^29.1.2",
+    "@rollup/plugin-node-resolve": "^16.1.0",
+    "@rollup/plugin-terser": "^1.1.0",
     "@types/node": "^22.0.0",
     "@types/semver": "^7.8.0",
     "@types/vscode": "^1.97.0",
     "@vscode/vsce": "^4.1.1",
     "rollup": "^4.69.3",
-    "typescript": "^7.0.2"
+    "typescript": "^7.1.2"
   },
   "dependencies": {
     "@gh-action-lock-ts/gh-action-lock-ts": "^1.0.0",
