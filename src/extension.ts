@@ -2,6 +2,7 @@ import * as vscode from "vscode";
 import * as path from "path";
 import { GitHubApiService } from "./githubApi";
 import { WorkflowParser, UpdateResult } from "./workflowParser";
+import { GitIgnoreMatcher, type GitIgnoreFile } from "./gitignore";
 import {
     buildLockfile,
     collectUses,
@@ -494,6 +495,66 @@ function findWorkflowFiles(folder: vscode.Uri): vscode.RelativePattern {
   return new vscode.RelativePattern(folder, "**/*.{yml,yaml}");
 }
 
+function findGitIgnoreFiles(folder: vscode.Uri): vscode.RelativePattern {
+  return new vscode.RelativePattern(folder, "**/.gitignore");
+}
+
+function relativePosixPath(rootPath: string, filePath: string): string | undefined {
+  const relative = path.relative(rootPath, filePath).split(path.sep).join("/");
+  if (
+    relative === "" ||
+    relative === ".." ||
+    relative.startsWith("../") ||
+    path.isAbsolute(relative)
+  ) {
+    return undefined;
+  }
+  return relative;
+}
+
+async function createGitIgnoreMatcher(
+  folder: vscode.Uri
+): Promise<{ root: vscode.Uri; matcher: GitIgnoreMatcher }> {
+  // A scan can start in a subfolder, but its parent workspace's .gitignore
+  // still applies. Outside a workspace, the selected folder is the rule root.
+  const root = vscode.workspace.getWorkspaceFolder(folder)?.uri ?? folder;
+  const files = await vscode.workspace.findFiles(
+    findGitIgnoreFiles(root),
+    WORKFLOW_SEARCH_EXCLUDE
+  );
+  const ignoreFiles: GitIgnoreFile[] = [];
+
+  for (const file of files) {
+    const content = await readTextFile(file);
+    const directory = relativePosixPath(root.fsPath, path.dirname(file.fsPath));
+    // The selected root itself has an empty relative directory.
+    const atRoot = path.dirname(file.fsPath) === root.fsPath;
+    if (content !== undefined && (atRoot || directory !== undefined)) {
+      ignoreFiles.push({ directory: atRoot ? "" : directory!, content });
+    }
+  }
+
+  return { root, matcher: new GitIgnoreMatcher(ignoreFiles) };
+}
+
+async function findWorkflowUris(folder: vscode.Uri): Promise<vscode.Uri[]> {
+  const [files, gitIgnore] = await Promise.all([
+    vscode.workspace.findFiles(
+      findWorkflowFiles(folder),
+      WORKFLOW_SEARCH_EXCLUDE
+    ),
+    createGitIgnoreMatcher(folder),
+  ]);
+
+  return files.filter((file) => {
+    const relative = relativePosixPath(gitIgnore.root.fsPath, file.fsPath);
+    return (
+      isWorkflowFileForFolder(folder.fsPath, file.fsPath) &&
+      (relative === undefined || !gitIgnore.matcher.ignores(relative))
+    );
+  });
+}
+
 async function updateAllWorkflowsInCurrentFolder(
   context: vscode.ExtensionContext,
   uri?: vscode.Uri
@@ -532,14 +593,7 @@ async function updateAllWorkflowsInCurrentFolder(
     }
   }
 
-  const files = (
-    await vscode.workspace.findFiles(
-      findWorkflowFiles(currentFolder),
-      WORKFLOW_SEARCH_EXCLUDE
-    )
-  ).filter((file) =>
-    isWorkflowFileForFolder(currentFolder.fsPath, file.fsPath)
-  );
+  const files = await findWorkflowUris(currentFolder);
 
   if (files.length === 0) {
     vscode.window.showInformationMessage(
@@ -920,14 +974,7 @@ async function createLocalActionYmlReader(
 async function collectLockfileSources(
   root: vscode.Uri
 ): Promise<WorkflowSource[]> {
-  const files = (
-    await vscode.workspace.findFiles(
-      findWorkflowFiles(root),
-      WORKFLOW_SEARCH_EXCLUDE
-    )
-  ).filter(
-    (file) => isWorkflowFileForFolder(root.fsPath, file.fsPath)
-  );
+  const files = await findWorkflowUris(root);
   const sources: WorkflowSource[] = [];
   for (const file of files) {
     const content = await readTextFile(file);
@@ -1416,6 +1463,7 @@ async function migrateTokenToSecretStorage(
 export {
   getCurrentFolder,
   findWorkflowFiles,
+  findWorkflowUris,
   isWorkflowFileForFolder,
   collectLockfileSources,
   createLocalActionYmlReader,
