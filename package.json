@@ -146,7 +146,7 @@
     "@types/semver": "^7.8.0",
     "@types/vscode": "^1.97.0",
     "@vscode/vsce": "^4.1.1",
-    "rollup": "^4.69.3",
+    "rollup": "^5.2.1",
     "typescript": "^7.1.2"
   },
   "dependencies": {
