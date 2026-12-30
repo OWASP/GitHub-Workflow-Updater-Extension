@@ -5,14 +5,17 @@ on:
     types: [published]
 
 # The Marketplace Trusted Publishing policy is scoped to release.ready.yml.
-permissions:
-  contents: read
-  id-token: write
+permissions: {}
 
 jobs:
   release:
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    # Only release commits reachable from main may publish. This blocks a
+    # release/tag aimed at an unmerged or side-branch commit.
+    permissions:
+      contents: read
+      id-token: write
     env:
       TAG: ${{ github.ref_name }}
     steps:
@@ -22,6 +25,22 @@ jobs:
           persist-credentials: false
           fetch-depth: 0
           fetch-tags: true
+      # Run these checks before installing dependencies or executing repository
+      # code: only commits merged to main may reach the secret-bearing steps.
+      - name: Verify the release tag is a version
+        run: |
+          if ! printf '%s' "$TAG" | grep -Eq '^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "release tag '$TAG' is not a release version (expected N.N.N); refusing to publish" >&2
+            exit 1
+          fi
+      - name: Verify the release commit is on main
+        run: |
+          release_commit="$(git rev-list -n 1 "$TAG")"
+          git fetch --no-tags origin main:refs/remotes/origin/main
+          if ! git merge-base --is-ancestor "$release_commit" refs/remotes/origin/main; then
+            echo "release commit $release_commit is not reachable from main; refusing to publish" >&2
+            exit 1
+          fi
       - name: Setup Node version
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -31,12 +50,6 @@ jobs:
         run: npm ci
       - name: Run Tests
         run: npm run pretest && npm test
-      - name: Verify the release tag is a version
-        run: |
-          if ! printf '%s' "$TAG" | grep -Eq '^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
-            echo "release tag '$TAG' is not a release version (expected N.N.N); refusing to publish" >&2
-            exit 1
-          fi
       - name: Set package.json version
         run: npm version "$TAG" --no-git-tag-version
       - name: Create Changelog
