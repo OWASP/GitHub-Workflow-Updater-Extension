@@ -4,12 +4,15 @@ on:
   release:
     types: [published]
 
-# The Marketplace Trusted Publishing policy is scoped to release.ready.yml.
+# Both registries use Trusted Publishing (OIDC), so there are no stored tokens.
+# The VS Code Marketplace and Open VSX registrations are both scoped to this
+# filename and the `production` environment; renaming either breaks publishing.
 permissions: {}
 
 jobs:
   release:
     runs-on: ubuntu-latest
+    environment: production
     timeout-minutes: 20
     # Only release commits reachable from main may publish. This blocks a
     # release/tag aimed at an unmerged or side-branch commit.
@@ -26,7 +29,7 @@ jobs:
           fetch-depth: 0
           fetch-tags: true
       # Run these checks before installing dependencies or executing repository
-      # code: only commits merged to main may reach the secret-bearing steps.
+      # code: only commits merged to main may reach the publishing steps.
       - name: Verify the release tag is a version
         run: |
           if ! printf '%s' "$TAG" | grep -Eq '^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
@@ -68,12 +71,7 @@ jobs:
       - name: Package Extension (OpenVSX)
         run: ./node_modules/.bin/vsce package "$TAG" --no-git-tag-version --no-update-package-json -o "OWASP-github-workflow-updater.github-workflow-updater-$TAG.vsix"
       - name: Publish to Open VSX Registry
-        continue-on-error: false
-        uses: HaaLeo/publish-vscode-extension@1b8df468b849f76a143b8c18bf0ffa2075398d12 # v2.1.0
-        with:
-          preRelease: false
-          pat: ${{ secrets.OPEN_VSX_TOKEN }}
-          extensionFile: "OWASP-github-workflow-updater.github-workflow-updater-${{ github.ref_name }}.vsix"
+        run: ./node_modules/.bin/ovsx publish "./OWASP-github-workflow-updater.github-workflow-updater-$TAG.vsix" --trusted-publishing
       - name: Set VS Code Marketplace identity
         run: node scripts/patch-package-json.js publisher=OWASP name=Github-Workflow-Updater-Extension 'displayName=OWASP GitHub Workflow Updater'
 
