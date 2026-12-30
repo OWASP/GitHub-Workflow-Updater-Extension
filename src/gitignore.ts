@@ -8,7 +8,6 @@ export interface GitIgnoreFile {
 
 interface IgnoreRules {
   directory: string;
-  depth: number;
   ignorecase: boolean;
   content: string;
   directMatchers: Map<string, ignore.Ignore>;
@@ -30,14 +29,13 @@ export class GitIgnoreMatcher {
     this.rules = files
       .map(({ directory, content }) => ({
         directory,
-        depth: directoryDepth(directory),
         // This matches Git's default core.ignoreCase on the usual file systems
         // for each platform. Remote extension hosts use their own OS.
         ignorecase: process.platform !== "linux",
         content,
         directMatchers: new Map<string, ignore.Ignore>(),
       }))
-      .sort((a, b) => a.depth - b.depth);
+      .sort((a, b) => directoryDepth(a.directory) - directoryDepth(b.directory));
   }
 
   ignores(relativePath: string): boolean {
@@ -48,26 +46,19 @@ export class GitIgnoreMatcher {
     // those rules apply to their contents, not to the directories themselves.
     for (let length = 1; length < parts.length; length++) {
       const parent = parts.slice(0, length).join("/");
-      if (this.test(parent, true, length - 1)) {
+      if (this.test(parent, true)) {
         return true;
       }
     }
 
-    return this.test(relativePath, false, parts.length - 1);
+    return this.test(relativePath, false);
   }
 
-  private test(
-    relativePath: string,
-    isDirectory: boolean,
-    parentDepth: number
-  ): boolean {
+  private test(relativePath: string, isDirectory: boolean): boolean {
     let ignored = false;
 
     for (const rules of this.rules) {
-      const { directory, depth } = rules;
-      if (depth > parentDepth) {
-        continue;
-      }
+      const { directory } = rules;
       if (
         directory !== "" &&
         relativePath !== directory &&
@@ -120,7 +111,7 @@ export class GitIgnoreMatcher {
         .split("/")
         .map((part) => part.replace(/[\\*?\[\]#! ]/g, "\\$&"))
         .join("/");
-      matcher.add(`!${literal}/`);
+      matcher.add({ pattern: `!${literal}/` });
     }
     rules.directMatchers.set(cacheKey, matcher);
     return matcher;

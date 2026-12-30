@@ -474,18 +474,23 @@ function getCurrentFolder(uri?: vscode.Uri): vscode.Uri | undefined {
  * their local actions are not rooted in the active workspace. */
 const WORKFLOW_SEARCH_EXCLUDE = "**/{node_modules,bower_components,.git}/**";
 
+function relativePosixPath(rootPath: string, filePath: string): string | undefined {
+  // path.relative() normalizes the result, so any traversal is a leading `..`
+  // segment. ignore's pathname validator rejects that along with absolute and
+  // empty paths, so callers never receive a path outside `rootPath`.
+  const relative = path.relative(rootPath, filePath);
+  if (!ignore.isPathValid(relative)) {
+    return undefined;
+  }
+  return relative.split(path.sep).join("/");
+}
+
 /** All ordinary nested YAML descendants are candidates; content validation
  * below distinguishes workflows from manifests and unrelated YAML. */
 function isWorkflowFileForFolder(folderPath: string, filePath: string): boolean {
-  const relative = path
-    .relative(folderPath, filePath)
-    .split(path.sep)
-    .join("/");
+  const relative = relativePosixPath(folderPath, filePath);
   return (
-    relative.length > 0 &&
-    relative !== ".." &&
-    !relative.startsWith("../") &&
-    !path.isAbsolute(relative) &&
+    relative !== undefined &&
     !/(?:^|\/)\.(?:git)(?:\/|$)/i.test(relative) &&
     !/(?:^|\/)(?:node_modules|bower_components)(?:\/|$)/i.test(relative) &&
     /\.(yml|yaml)$/i.test(relative)
@@ -498,16 +503,6 @@ function findWorkflowFiles(folder: vscode.Uri): vscode.RelativePattern {
 
 function findGitIgnoreFiles(folder: vscode.Uri): vscode.RelativePattern {
   return new vscode.RelativePattern(folder, "**/.gitignore");
-}
-
-function relativePosixPath(rootPath: string, filePath: string): string | undefined {
-  const relative = path.relative(rootPath, filePath);
-  // Reject absolute paths and `..` traversal with the ignore library's own
-  // `path.relative()`d pathname contract instead of hand-rolled checks.
-  if (!ignore.isPathValid(relative)) {
-    return undefined;
-  }
-  return relative.split(path.sep).join("/");
 }
 
 async function createGitIgnoreMatcher(
@@ -545,11 +540,11 @@ async function findWorkflowUris(folder: vscode.Uri): Promise<vscode.Uri[]> {
   ]);
 
   return files.filter((file) => {
+    if (!isWorkflowFileForFolder(folder.fsPath, file.fsPath)) {
+      return false;
+    }
     const relative = relativePosixPath(gitIgnore.root.fsPath, file.fsPath);
-    return (
-      isWorkflowFileForFolder(folder.fsPath, file.fsPath) &&
-      (relative === undefined || !gitIgnore.matcher.ignores(relative))
-    );
+    return relative !== undefined && !gitIgnore.matcher.ignores(relative);
   });
 }
 
