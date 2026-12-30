@@ -132,7 +132,7 @@
   "scripts": {
     "vscode:prepublish": "npm run compile && npm run bundle",
     "bundle": "rollup -c rollup.config.mjs",
-    "package": "npx vsce package --no-git-tag-version --no-update-package-json",
+    "package": "vsce package --no-git-tag-version --no-update-package-json",
     "compile": "tsc -p ./",
     "watch": "tsc -watch -p ./",
     "pretest": "npm run compile",
