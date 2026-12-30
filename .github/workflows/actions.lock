@@ -9,7 +9,7 @@ workflows:
     '.github/workflows/release.ready.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
         - 'actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1'
-        - 'haaleo/publish-vscode-extension@1b8df468b849f76a143b8c18bf0ffa2075398d12'
+        - 'haaleo/publish-vscode-extension@f72f8a435f000ee1119a21d8344a492cb3f116e7'
     '.github/workflows/test-prs.yml':
         - 'actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1'
         - 'actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1'
@@ -24,8 +24,8 @@ dependencies:
         commit: 'sha1-949feb2413d6458794dcd2491c4babbbce0c15c1'
         owner_id: 44036562
         repo_id: 189476904
-    'haaleo/publish-vscode-extension@1b8df468b849f76a143b8c18bf0ffa2075398d12':
-        ref: 'v2.1.0'
-        commit: 'sha1-1b8df468b849f76a143b8c18bf0ffa2075398d12'
+    'haaleo/publish-vscode-extension@f72f8a435f000ee1119a21d8344a492cb3f116e7':
+        ref: 'v2.2.0'
+        commit: 'sha1-f72f8a435f000ee1119a21d8344a492cb3f116e7'
         owner_id: 23164374
         repo_id: 273933544
