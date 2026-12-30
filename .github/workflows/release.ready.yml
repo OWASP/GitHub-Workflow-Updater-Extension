@@ -5,36 +5,53 @@ on:
     types: [published]
 
 # The Marketplace Trusted Publishing policy is scoped to release.ready.yml.
-permissions:
-  contents: read
-  id-token: write
+permissions: {}
 
 jobs:
   release:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    # Only release commits reachable from main may publish. This blocks a
+    # release/tag aimed at an unmerged or side-branch commit.
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      TAG: ${{ github.ref_name }}
     steps:
       - name: Clone Repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          persist-credentials: false
           fetch-depth: 0
           fetch-tags: true
+      # Run these checks before installing dependencies or executing repository
+      # code: only commits merged to main may reach the secret-bearing steps.
+      - name: Verify the release tag is a version
+        run: |
+          if ! printf '%s' "$TAG" | grep -Eq '^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "release tag '$TAG' is not a release version (expected N.N.N); refusing to publish" >&2
+            exit 1
+          fi
+      - name: Verify the release commit is on main
+        run: |
+          release_commit="$(git rev-list -n 1 "$TAG")"
+          git fetch --no-tags origin main:refs/remotes/origin/main
+          if ! git merge-base --is-ancestor "$release_commit" refs/remotes/origin/main; then
+            echo "release commit $release_commit is not reachable from main; refusing to publish" >&2
+            exit 1
+          fi
       - name: Setup Node version
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 24
+          cache: npm
       - name: Install dependencies
         run: npm ci
       - name: Run Tests
         run: npm run pretest && npm test
-      - name: Verify the release tag is a version
-        run: |
-          tag="${{ github.ref_name }}"
-          if ! printf '%s' "$tag" | grep -Eq '^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
-            echo "release tag '$tag' is not a release version (expected N.N.N); refusing to publish" >&2
-            exit 1
-          fi
       - name: Set package.json version
-        run: npm version ${{github.ref_name}} --no-git-tag-version
+        run: npm version "$TAG" --no-git-tag-version
       - name: Create Changelog
         run: |
           prev="$(git describe --tags --abbrev=0 2>/dev/null || true)"
@@ -49,18 +66,18 @@ jobs:
       - name: Set OpenVSX identity
         run: node scripts/patch-package-json.js publisher=OWASP-github-workflow-updater
       - name: Package Extension (OpenVSX)
-        run: npx vsce package ${{github.ref_name}} --no-git-tag-version --no-update-package-json -o "OWASP-github-workflow-updater.github-workflow-updater-${{github.ref_name}}.vsix"
+        run: ./node_modules/.bin/vsce package "$TAG" --no-git-tag-version --no-update-package-json -o "OWASP-github-workflow-updater.github-workflow-updater-$TAG.vsix"
       - name: Publish to Open VSX Registry
         continue-on-error: false
         uses: HaaLeo/publish-vscode-extension@1b8df468b849f76a143b8c18bf0ffa2075398d12 # v2.1.0
         with:
           preRelease: false
           pat: ${{ secrets.OPEN_VSX_TOKEN }}
-          extensionFile: "OWASP-github-workflow-updater.github-workflow-updater-${{github.ref_name}}.vsix"
+          extensionFile: "OWASP-github-workflow-updater.github-workflow-updater-${{ github.ref_name }}.vsix"
       - name: Set VS Code Marketplace identity
         run: node scripts/patch-package-json.js publisher=OWASP name=Github-Workflow-Updater-Extension 'displayName=OWASP GitHub Workflow Updater'
 
       - name: Package Extension (VS Code Marketplace)
-        run: npx vsce package ${{github.ref_name}} --no-git-tag-version --no-update-package-json -o "OWASP.Github-Workflow-Updater-Extension-${{github.ref_name}}.vsix"
+        run: ./node_modules/.bin/vsce package "$TAG" --no-git-tag-version --no-update-package-json -o "OWASP.Github-Workflow-Updater-Extension-$TAG.vsix"
       - name: Publish to Visual Studio Marketplace
-        run: npx vsce publish --packagePath "./OWASP.Github-Workflow-Updater-Extension-${{github.ref_name}}.vsix" --no-git-tag-version --no-update-package-json --oidc
+        run: ./node_modules/.bin/vsce publish --packagePath "./OWASP.Github-Workflow-Updater-Extension-$TAG.vsix" --no-git-tag-version --no-update-package-json --oidc

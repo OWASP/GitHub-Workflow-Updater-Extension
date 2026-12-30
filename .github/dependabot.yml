@@ -17,3 +17,10 @@ updates:
       patch-and-minor:
         update-types: ["patch", "minor"]
     open-pull-requests-limit: 5
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    cooldown:
+      default-days: 5 # Make compromised action releases less likely to land
+    open-pull-requests-limit: 5
