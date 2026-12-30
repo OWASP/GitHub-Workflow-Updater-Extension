@@ -111,7 +111,7 @@ export class GitIgnoreMatcher {
         .split("/")
         .map((part) => part.replace(/[\\*?\[\]#! ]/g, "\\$&"))
         .join("/");
-      matcher.add({ pattern: `!${literal}/` });
+      matcher.add({ pattern: `!/${literal}/` });
     }
     rules.directMatchers.set(cacheKey, matcher);
     return matcher;

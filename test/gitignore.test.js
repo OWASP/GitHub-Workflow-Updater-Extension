@@ -84,3 +84,18 @@ test("a direct descendant rule still applies after a directory negation", () => 
 
   assert.equal(rules.ignores("nested/sub/ci.yml"), true);
 });
+
+test("parent neutralization stays anchored to the tested ancestor", () => {
+  const rules = matcher([{ directory: "", content: "/a/a/\n" }]);
+
+  assert.equal(rules.ignores("a/a/ci.yml"), true);
+  assert.equal(rules.ignores("x/a/a/ci.yml"), false);
+});
+
+test("a negation cannot re-include a file under an ignored parent directory", () => {
+  const rules = matcher([
+    { directory: "", content: "generated/**\n!generated/generated/ci.yml\n" },
+  ]);
+
+  assert.equal(rules.ignores("generated/generated/ci.yml"), true);
+});

@@ -505,6 +505,33 @@ function findGitIgnoreFiles(folder: vscode.Uri): vscode.RelativePattern {
   return new vscode.RelativePattern(folder, "**/.gitignore");
 }
 
+/** Read one applicable .gitignore file. A discovered rule file that cannot be
+ * read is an error: silently skipping it would apply incomplete exclusions to a
+ * write-producing scan. */
+async function readGitIgnoreFile(uri: vscode.Uri): Promise<string> {
+  try {
+    const bytes = await vscode.workspace.fs.readFile(uri);
+    return Buffer.from(bytes).toString("utf8");
+  } catch (error) {
+    const detail = error instanceof Error ? error.message : String(error);
+    throw new Error(
+      `Cannot read ${uri.fsPath} to apply gitignore rules: ${detail}`
+    );
+  }
+}
+
+function isRelevantGitIgnoreDirectory(
+  ignoreDirectory: string,
+  scanDirectory: string
+): boolean {
+  if (ignoreDirectory === "" || scanDirectory === "") return true;
+  return (
+    ignoreDirectory === scanDirectory ||
+    scanDirectory.startsWith(`${ignoreDirectory}/`) ||
+    ignoreDirectory.startsWith(`${scanDirectory}/`)
+  );
+}
+
 async function createGitIgnoreMatcher(
   folder: vscode.Uri
 ): Promise<{ root: vscode.Uri; matcher: GitIgnoreMatcher }> {
@@ -515,16 +542,23 @@ async function createGitIgnoreMatcher(
     findGitIgnoreFiles(root),
     WORKFLOW_SEARCH_EXCLUDE
   );
+  const scanDirectory = path
+    .relative(root.fsPath, folder.fsPath)
+    .split(path.sep)
+    .join("/");
   const ignoreFiles: GitIgnoreFile[] = [];
 
   for (const file of files) {
-    const content = await readTextFile(file);
-    const directory = relativePosixPath(root.fsPath, path.dirname(file.fsPath));
-    // The selected root itself has an empty relative directory.
     const atRoot = path.dirname(file.fsPath) === root.fsPath;
-    if (content !== undefined && (atRoot || directory !== undefined)) {
-      ignoreFiles.push({ directory: atRoot ? "" : directory!, content });
-    }
+    const directory = atRoot
+      ? ""
+      : relativePosixPath(root.fsPath, path.dirname(file.fsPath));
+    if (directory === undefined) continue;
+    // Only ancestor rules and rules inside the selected folder can match its
+    // workflows; sibling subtrees would just add serial reads before discovery.
+    if (!isRelevantGitIgnoreDirectory(directory, scanDirectory)) continue;
+    const content = await readGitIgnoreFile(file);
+    ignoreFiles.push({ directory, content });
   }
 
   return { root, matcher: new GitIgnoreMatcher(ignoreFiles) };

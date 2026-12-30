@@ -449,6 +449,63 @@ test("findWorkflowUris ignores gitignore files outside the rule root", async () 
   );
 });
 
+test("discovery fails closed when an applicable gitignore cannot be read", async () => {
+  const { mockVscode } = createMockVscode({
+    documents: new Map(),
+    ignoreFilesResult: [{ fsPath: "/repo/.gitignore" }],
+    findFilesResult: [{ fsPath: "/repo/.github/workflows/ci.yml" }],
+  });
+  const extension = loadExtension(mockVscode);
+
+  await assert.rejects(
+    () => extension.findWorkflowUris(mockVscode.Uri.file("/repo")),
+    /Cannot read \/repo\/\.gitignore/
+  );
+  await assert.rejects(
+    () => extension.collectLockfileSources(mockVscode.Uri.file("/repo")),
+    /Cannot read \/repo\/\.gitignore/
+  );
+});
+
+test("subfolder discovery reads only applicable gitignore files", async () => {
+  const { mockVscode } = createMockVscode({
+    workspaceFolders: [
+      { uri: { fsPath: "/repo" }, name: "repo", index: 0 },
+    ],
+    documents: new Map([
+      ["/repo/.gitignore", "generated/\n"],
+      ["/repo/packages/.gitignore", "pkg-generated/\n"],
+      ["/repo/packages/app/.gitignore", "private/\n"],
+      ["/repo/packages/app/sub/.gitignore", "sub-ignored/\n"],
+    ]),
+    ignoreFilesResult: [
+      { fsPath: "/repo/.gitignore" },
+      { fsPath: "/repo/packages/.gitignore" },
+      { fsPath: "/repo/packages/app/.gitignore" },
+      { fsPath: "/repo/packages/app/sub/.gitignore" },
+      // A sibling's ignore file cannot affect this folder-scoped scan.
+      { fsPath: "/repo/packages/other/.gitignore" },
+    ],
+    findFilesResult: [
+      "/repo/packages/app/generated/ci.yml",
+      "/repo/packages/app/pkg-generated/ci.yml",
+      "/repo/packages/app/private/ci.yml",
+      "/repo/packages/app/sub/sub-ignored/ci.yml",
+      "/repo/packages/app/workflows/ci.yml",
+    ].map((fsPath) => ({ fsPath })),
+  });
+  const extension = loadExtension(mockVscode);
+
+  const result = await extension.findWorkflowUris(
+    mockVscode.Uri.file("/repo/packages/app")
+  );
+
+  assert.deepEqual(
+    result.map(({ fsPath }) => fsPath),
+    ["/repo/packages/app/workflows/ci.yml"]
+  );
+});
+
 test("updateAllWorkflows recurses and skips non-workflow YAML without errors", async () => {
   const root = "/Users/richard/src/monorepo";
   const decoys = [
