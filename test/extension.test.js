@@ -433,6 +433,22 @@ test("findWorkflowUris uses parent workspace gitignores for a subfolder scan", a
   );
 });
 
+test("findWorkflowUris ignores gitignore files outside the rule root", async () => {
+  const { mockVscode } = createMockVscode({
+    documents: new Map([["/outside/.gitignore", "*.yml\n"]]),
+    ignoreFilesResult: [{ fsPath: "/outside/.gitignore" }],
+    findFilesResult: [{ fsPath: "/repo/.github/workflows/ci.yml" }],
+  });
+  const extension = loadExtension(mockVscode);
+
+  const result = await extension.findWorkflowUris(mockVscode.Uri.file("/repo"));
+
+  assert.deepEqual(
+    result.map(({ fsPath }) => fsPath),
+    ["/repo/.github/workflows/ci.yml"]
+  );
+});
+
 test("updateAllWorkflows recurses and skips non-workflow YAML without errors", async () => {
   const root = "/Users/richard/src/monorepo";
   const decoys = [

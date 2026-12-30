@@ -1,5 +1,6 @@
 import * as vscode from "vscode";
 import * as path from "path";
+import ignore = require("ignore");
 import { GitHubApiService } from "./githubApi";
 import { WorkflowParser, UpdateResult } from "./workflowParser";
 import { GitIgnoreMatcher, type GitIgnoreFile } from "./gitignore";
@@ -500,16 +501,13 @@ function findGitIgnoreFiles(folder: vscode.Uri): vscode.RelativePattern {
 }
 
 function relativePosixPath(rootPath: string, filePath: string): string | undefined {
-  const relative = path.relative(rootPath, filePath).split(path.sep).join("/");
-  if (
-    relative === "" ||
-    relative === ".." ||
-    relative.startsWith("../") ||
-    path.isAbsolute(relative)
-  ) {
+  const relative = path.relative(rootPath, filePath);
+  // Reject absolute paths and `..` traversal with the ignore library's own
+  // `path.relative()`d pathname contract instead of hand-rolled checks.
+  if (!ignore.isPathValid(relative)) {
     return undefined;
   }
-  return relative;
+  return relative.split(path.sep).join("/");
 }
 
 async function createGitIgnoreMatcher(
