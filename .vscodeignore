@@ -15,4 +15,5 @@ node_modules/**
 vendor/**
 out/githubApi.js
 out/workflowParser.js
+out/gitignore.js
 logo.jpg

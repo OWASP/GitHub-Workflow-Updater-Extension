@@ -167,6 +167,9 @@ function createMockVscode(options = {}) {
       },
       async findFiles(pattern, exclude) {
         findFilesCalls.push({ pattern, exclude });
+        if (pattern.pattern === "**/.gitignore") {
+          return options.ignoreFilesResult || [];
+        }
         return options.findFilesResult || [];
       },
       fs: {
@@ -365,6 +368,144 @@ test("nested YAML candidates stay inside the selected folder", () => {
   }
 });
 
+test("findWorkflowUris excludes workflows matched by workspace and nested gitignores", async () => {
+  const root = "/repo";
+  const files = [
+    ".github/workflows/ci.yml",
+    ".venv/lib/python/site-packages/pkg/.github/workflows/vendor.yml",
+    "generated/drop.yml",
+    "generated/keep.yml",
+    "packages/app/private/deploy.yaml",
+    "packages/other/private/deploy.yaml",
+  ];
+  const { mockVscode, findFilesCalls } = createMockVscode({
+    documents: new Map([
+      ["/repo/.gitignore", ".venv/\ngenerated/*\n!generated/keep.yml\n"],
+      ["/repo/packages/app/.gitignore", "private/\n"],
+    ]),
+    ignoreFilesResult: [
+      { fsPath: "/repo/.gitignore" },
+      { fsPath: "/repo/packages/app/.gitignore" },
+    ],
+    findFilesResult: files.map((fsPath) => ({ fsPath: path.join(root, fsPath) })),
+  });
+  const extension = loadExtension(mockVscode);
+
+  const result = await extension.findWorkflowUris(mockVscode.Uri.file(root));
+
+  assert.deepEqual(
+    result.map(({ fsPath }) => path.relative(root, fsPath).split(path.sep).join("/")),
+    [
+      ".github/workflows/ci.yml",
+      "generated/keep.yml",
+      "packages/other/private/deploy.yaml",
+    ]
+  );
+  const ignoreSearch = findFilesCalls.find(
+    ({ pattern }) => pattern.pattern === "**/.gitignore"
+  );
+  assert.ok(ignoreSearch);
+  assert.equal(ignoreSearch.pattern.base, root);
+  assert.match(ignoreSearch.exclude, /node_modules/);
+});
+
+test("findWorkflowUris uses parent workspace gitignores for a subfolder scan", async () => {
+  const { mockVscode } = createMockVscode({
+    workspaceFolders: [
+      { uri: { fsPath: "/repo" }, name: "repo", index: 0 },
+    ],
+    documents: new Map([["/repo/.gitignore", "generated/\n"]]),
+    ignoreFilesResult: [{ fsPath: "/repo/.gitignore" }],
+    findFilesResult: [
+      { fsPath: "/repo/packages/app/generated/ci.yml" },
+      { fsPath: "/repo/packages/app/workflows/ci.yml" },
+    ],
+  });
+  const extension = loadExtension(mockVscode);
+
+  const result = await extension.findWorkflowUris(
+    mockVscode.Uri.file("/repo/packages/app")
+  );
+
+  assert.deepEqual(
+    result.map(({ fsPath }) => fsPath),
+    ["/repo/packages/app/workflows/ci.yml"]
+  );
+});
+
+test("findWorkflowUris ignores gitignore files outside the rule root", async () => {
+  const { mockVscode } = createMockVscode({
+    documents: new Map([["/outside/.gitignore", "*.yml\n"]]),
+    ignoreFilesResult: [{ fsPath: "/outside/.gitignore" }],
+    findFilesResult: [{ fsPath: "/repo/.github/workflows/ci.yml" }],
+  });
+  const extension = loadExtension(mockVscode);
+
+  const result = await extension.findWorkflowUris(mockVscode.Uri.file("/repo"));
+
+  assert.deepEqual(
+    result.map(({ fsPath }) => fsPath),
+    ["/repo/.github/workflows/ci.yml"]
+  );
+});
+
+test("discovery fails closed when an applicable gitignore cannot be read", async () => {
+  const { mockVscode } = createMockVscode({
+    documents: new Map(),
+    ignoreFilesResult: [{ fsPath: "/repo/.gitignore" }],
+    findFilesResult: [{ fsPath: "/repo/.github/workflows/ci.yml" }],
+  });
+  const extension = loadExtension(mockVscode);
+
+  await assert.rejects(
+    () => extension.findWorkflowUris(mockVscode.Uri.file("/repo")),
+    /Cannot read \/repo\/\.gitignore/
+  );
+  await assert.rejects(
+    () => extension.collectLockfileSources(mockVscode.Uri.file("/repo")),
+    /Cannot read \/repo\/\.gitignore/
+  );
+});
+
+test("subfolder discovery reads only applicable gitignore files", async () => {
+  const { mockVscode } = createMockVscode({
+    workspaceFolders: [
+      { uri: { fsPath: "/repo" }, name: "repo", index: 0 },
+    ],
+    documents: new Map([
+      ["/repo/.gitignore", "generated/\n"],
+      ["/repo/packages/.gitignore", "pkg-generated/\n"],
+      ["/repo/packages/app/.gitignore", "private/\n"],
+      ["/repo/packages/app/sub/.gitignore", "sub-ignored/\n"],
+    ]),
+    ignoreFilesResult: [
+      { fsPath: "/repo/.gitignore" },
+      { fsPath: "/repo/packages/.gitignore" },
+      { fsPath: "/repo/packages/app/.gitignore" },
+      { fsPath: "/repo/packages/app/sub/.gitignore" },
+      // A sibling's ignore file cannot affect this folder-scoped scan.
+      { fsPath: "/repo/packages/other/.gitignore" },
+    ],
+    findFilesResult: [
+      "/repo/packages/app/generated/ci.yml",
+      "/repo/packages/app/pkg-generated/ci.yml",
+      "/repo/packages/app/private/ci.yml",
+      "/repo/packages/app/sub/sub-ignored/ci.yml",
+      "/repo/packages/app/workflows/ci.yml",
+    ].map((fsPath) => ({ fsPath })),
+  });
+  const extension = loadExtension(mockVscode);
+
+  const result = await extension.findWorkflowUris(
+    mockVscode.Uri.file("/repo/packages/app")
+  );
+
+  assert.deepEqual(
+    result.map(({ fsPath }) => fsPath),
+    ["/repo/packages/app/workflows/ci.yml"]
+  );
+});
+
 test("updateAllWorkflows recurses and skips non-workflow YAML without errors", async () => {
   const root = "/Users/richard/src/monorepo";
   const decoys = [
@@ -497,14 +638,18 @@ test("collectLockfileSources includes deeply nested workflows and filters non-wo
   const nested = "teams/nested/deeply/workflows/deploy.yaml";
   const decoy = ".github/actions/build/action.yml";
   const template = "scaffolding/generated-workflow.yaml";
+  const vendored = ".venv/package/.github/workflows/vendored.yml";
   const documents = new Map([
     [path.join(root, direct), "jobs:\n  reusable:\n    steps: []\n"],
     [path.join(root, nested), "jobs:\n  deploy:\n    steps: []\n"],
     [path.join(root, decoy), "runs:\n  using: composite\n  steps: []\n"],
+    [path.join(root, vendored), "jobs:\n  vendored:\n    steps: []\n"],
     [path.join(root, template), "jobs:\n  build:\n    steps:\n      - uses: example/tool@replace_revision\n"],
+    [path.join(root, ".gitignore"), ".venv/\n"],
   ]);
   const { mockVscode, findFilesCalls } = createMockVscode({
     documents,
+    ignoreFilesResult: [{ fsPath: path.join(root, ".gitignore") }],
     findFilesResult: [...documents.keys()].map((fsPath) => ({ fsPath })),
   });
   const extension = loadExtension(mockVscode);

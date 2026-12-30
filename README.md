@@ -65,8 +65,11 @@ Every YAML descendant is inspected, but valid YAML documents without workflow `j
 as composite `action.yml` manifests, Dependabot/actionlint configuration, and unrelated
 configuration—are skipped rather than reported as invalid workflows. YAML syntax errors are
 still reported per file. Package-manager dependency trees and VCS control directories are
-excluded from discovery because their workflows use a different repository root. Workflow
-templates with unresolved action-reference placeholders are left unchanged rather than being
+excluded from discovery because their workflows use a different repository root. Discovery also
+honors workspace `.gitignore` files, including nested rules and negations, for both workflow
+updates and lockfile collection. This excludes ignored dependency, virtual-environment, and
+generated trees without maintaining a separate list of directory names. Workflow templates with
+unresolved action-reference placeholders are left unchanged rather than being
 sent to GitHub as though they were deployable references; such templates are also omitted
 from lockfile generation.
 
