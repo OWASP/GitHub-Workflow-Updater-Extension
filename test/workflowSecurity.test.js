@@ -12,12 +12,33 @@ function loadWorkflow(name) {
     return { content, workflow: YAML.parse(content) };
 }
 
-function eachStep(workflow, callback) {
+function eachJob(workflow, callback) {
     for (const [jobName, job] of Object.entries(workflow.jobs || {})) {
+        callback({ jobName, job });
+    }
+}
+
+function eachStep(workflow, callback) {
+    eachJob(workflow, ({ jobName, job }) => {
         for (const [index, step] of (job.steps || []).entries()) {
             callback({ jobName, job, index, step });
         }
-    }
+    });
+}
+
+// Job-level reusable workflow calls are remote references too, even though
+// they have no steps of their own.
+function eachRemoteReference(workflow, callback) {
+    eachJob(workflow, ({ jobName, job }) => {
+        if (isRemoteAction(job.uses)) {
+            callback({ jobName, index: -1, step: { uses: job.uses } });
+        }
+    });
+    eachStep(workflow, ({ jobName, index, step }) => {
+        if (isRemoteAction(step.uses)) {
+            callback({ jobName, index, step });
+        }
+    });
 }
 
 function isRemoteAction(uses) {
@@ -33,13 +54,14 @@ test("all remote workflow actions are pinned to full commit SHAs", () => {
     for (const name of fs.readdirSync(workflowDir)) {
         if (!name.endsWith(".yml") && !name.endsWith(".yaml")) continue;
         const { workflow } = loadWorkflow(name);
-        eachStep(workflow, ({ jobName, index, step }) => {
-            if (!isRemoteAction(step.uses)) return;
+        eachRemoteReference(workflow, ({ jobName, index, step }) => {
             const ref = step.uses.slice(step.uses.lastIndexOf("@") + 1);
+            const location =
+                index < 0 ? `job ${jobName}` : `job ${jobName} step ${index + 1}`;
             assert.match(
                 ref,
                 /^[0-9a-f]{40}$/i,
-                `${name} job ${jobName} step ${index + 1} is not pinned: ${step.uses}`
+                `${name} ${location} is not pinned: ${step.uses}`
             );
         });
     }
@@ -99,12 +121,21 @@ test("every npm ci in CI uses --ignore-scripts", () => {
         if (!name.endsWith(".yml") && !name.endsWith(".yaml")) continue;
         const { workflow } = loadWorkflow(name);
         eachStep(workflow, ({ jobName, index, step }) => {
-            if (typeof step.run === "string" && /\bnpm ci\b/.test(step.run)) {
-                assert.match(
-                    step.run,
-                    /\bnpm ci\b[^\n]*--ignore-scripts/,
-                    `${name} job ${jobName} step ${index + 1} runs npm ci without --ignore-scripts`
-                );
+            if (typeof step.run !== "string") return;
+
+            // Check every invocation, not just the first one in a chained or
+            // multi-line shell command. Ignore shell comments so a commented
+            // flag cannot make an unsafe install look protected.
+            const script = step.run.replace(/\\\r?\n/g, " ");
+            for (const line of script.split("\n")) {
+                const commandLine = line.replace(/(^|\s)#.*$/, "");
+                for (const match of commandLine.matchAll(/\bnpm\s+ci\b([^;&|\n]*)/g)) {
+                    assert.match(
+                        match[1],
+                        /(?:^|\s)--ignore-scripts(?:\s|$)/,
+                        `${name} job ${jobName} step ${index + 1} runs npm ci without --ignore-scripts`
+                    );
+                }
             }
         });
     }
@@ -117,8 +148,7 @@ test("actions.lock covers every remote action used by a workflow", () => {
         const workflowPath = `.github/workflows/${name}`;
         const covered = lockfile.workflows[workflowPath] || [];
 
-        eachStep(workflow, ({ step }) => {
-            if (!isRemoteAction(step.uses)) return;
+        eachRemoteReference(workflow, ({ step }) => {
             assert.ok(
                 covered.includes(step.uses),
                 `${workflowPath} is missing a lockfile entry for ${step.uses}`

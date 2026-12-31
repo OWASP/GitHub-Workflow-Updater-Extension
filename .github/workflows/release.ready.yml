@@ -87,7 +87,9 @@ jobs:
           name: release-vsix
           path: release-artifacts/
           if-no-files-found: error
-          retention-days: 1
+          # The publish job may wait on a production reviewer, so keep the
+          # artifacts available for the maximum supported retention window.
+          retention-days: 90
 
   # This is the only job with id-token: write. It does not run the test,
   # packaging, or repository-defined npm scripts; it only verifies and
