@@ -10,15 +10,14 @@ on:
 permissions: {}
 
 jobs:
-  release:
+  # Build and test without access to an OIDC token. Only the artifacts produced
+  # here are passed to the publishing job, so repository/build code cannot mint
+  # a registry credential.
+  build:
     runs-on: ubuntu-latest
-    environment: production
     timeout-minutes: 20
-    # Only release commits reachable from main may publish. This blocks a
-    # release/tag aimed at an unmerged or side-branch commit.
     permissions:
       contents: read
-      id-token: write
     env:
       TAG: ${{ github.ref_name }}
     steps:
@@ -29,7 +28,7 @@ jobs:
           fetch-depth: 0
           fetch-tags: true
       # Run these checks before installing dependencies or executing repository
-      # code: only commits merged to main may reach the publishing steps.
+      # code: only commits merged to main may produce release artifacts.
       - name: Verify the release tag is a version
         run: |
           if ! printf '%s' "$TAG" | grep -Eq '^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
@@ -48,9 +47,10 @@ jobs:
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
           node-version: 24
-          cache: npm
+      # Release jobs intentionally do not restore the shared npm cache. The
+      # published artifact should be built from the lockfile alone.
       - name: Install dependencies
-        run: npm ci
+        run: npm ci --ignore-scripts
       - name: Run Tests
         run: npm run pretest && npm test
       - name: Set package.json version
@@ -69,13 +69,78 @@ jobs:
       - name: Set OpenVSX identity
         run: node scripts/patch-package-json.js publisher=OWASP-github-workflow-updater
       - name: Package Extension (OpenVSX)
-        run: ./node_modules/.bin/vsce package "$TAG" --no-git-tag-version --no-update-package-json -o "OWASP-github-workflow-updater.github-workflow-updater-$TAG.vsix"
-      - name: Publish to Open VSX Registry
-        run: ./node_modules/.bin/ovsx publish "./OWASP-github-workflow-updater.github-workflow-updater-$TAG.vsix" --trusted-publishing
+        run: |
+          mkdir -p release-artifacts
+          ./node_modules/.bin/vsce package "$TAG" --no-git-tag-version --no-update-package-json -o "release-artifacts/OWASP-github-workflow-updater.github-workflow-updater-$TAG.vsix"
       - name: Set VS Code Marketplace identity
         run: node scripts/patch-package-json.js publisher=OWASP name=Github-Workflow-Updater-Extension 'displayName=OWASP GitHub Workflow Updater'
-
       - name: Package Extension (VS Code Marketplace)
-        run: ./node_modules/.bin/vsce package "$TAG" --no-git-tag-version --no-update-package-json -o "OWASP.Github-Workflow-Updater-Extension-$TAG.vsix"
+        run: ./node_modules/.bin/vsce package "$TAG" --no-git-tag-version --no-update-package-json -o "release-artifacts/OWASP.Github-Workflow-Updater-Extension-$TAG.vsix"
+      - name: Generate artifact checksums
+        run: |
+          cd release-artifacts
+          sha256sum -- *.vsix > SHA256SUMS
+          cat SHA256SUMS
+      - name: Upload release artifacts
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-vsix
+          path: release-artifacts/
+          if-no-files-found: error
+          # The publish job may wait on a production reviewer, so keep the
+          # artifacts available for the maximum supported retention window.
+          retention-days: 90
+
+  # This is the only job with id-token: write. It does not run the test,
+  # packaging, or repository-defined npm scripts; it only verifies and
+  # publishes the artifacts produced by the unprivileged build job.
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    environment: production
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    env:
+      TAG: ${{ github.ref_name }}
+    steps:
+      - name: Clone Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          fetch-tags: true
+      - name: Verify the release tag is a version
+        run: |
+          if ! printf '%s' "$TAG" | grep -Eq '^v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "release tag '$TAG' is not a release version (expected N.N.N); refusing to publish" >&2
+            exit 1
+          fi
+      - name: Verify the release commit is on main
+        run: |
+          release_commit="$(git rev-list -n 1 "$TAG")"
+          git fetch --no-tags origin main:refs/remotes/origin/main
+          if ! git merge-base --is-ancestor "$release_commit" refs/remotes/origin/main; then
+            echo "release commit $release_commit is not reachable from main; refusing to publish" >&2
+            exit 1
+          fi
+      - name: Setup Node version
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+      - name: Install dependencies
+        run: npm ci --ignore-scripts
+      - name: Download release artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-vsix
+          path: release-artifacts
+      - name: Verify artifact checksums
+        run: |
+          cd release-artifacts
+          sha256sum -c SHA256SUMS
+      - name: Publish to Open VSX Registry
+        run: ./node_modules/.bin/ovsx publish "./release-artifacts/OWASP-github-workflow-updater.github-workflow-updater-$TAG.vsix" --trusted-publishing
       - name: Publish to Visual Studio Marketplace
-        run: ./node_modules/.bin/vsce publish --packagePath "./OWASP.Github-Workflow-Updater-Extension-$TAG.vsix" --no-git-tag-version --no-update-package-json --oidc
+        run: ./node_modules/.bin/vsce publish --packagePath "./release-artifacts/OWASP.Github-Workflow-Updater-Extension-$TAG.vsix" --no-git-tag-version --no-update-package-json --oidc
