@@ -116,28 +116,52 @@ test("release OIDC is isolated to the reviewed publish job", () => {
     assert.doesNotMatch(publishCommands, /npm run|npm test|vsce package/);
 });
 
+function assertSafeNpmCiCommands(workflowName, jobName, stepIndex, script) {
+    // Join shell line continuations, then require each line that invokes
+    // `npm ci` to be a simple, auditable command. Reject chaining, quotes,
+    // and other shell syntax instead of trying to parse it: a quoted '#'
+    // is not a comment and can otherwise hide a second unsafe install.
+    const normalized = script.replace(/\\\r?\n/g, " ");
+    for (const [lineIndex, line] of normalized.split("\n").entries()) {
+        if (!/\bnpm\s+ci\b/.test(line)) continue;
+        assert.match(
+            line.trim(),
+            /^npm ci --ignore-scripts(?:\s+#.*)?$/,
+            `${workflowName} job ${jobName} step ${stepIndex + 1} line ${lineIndex + 1} must be a simple 'npm ci --ignore-scripts' command`
+        );
+    }
+}
+
 test("every npm ci in CI uses --ignore-scripts", () => {
     for (const name of fs.readdirSync(workflowDir)) {
         if (!name.endsWith(".yml") && !name.endsWith(".yaml")) continue;
         const { workflow } = loadWorkflow(name);
         eachStep(workflow, ({ jobName, index, step }) => {
-            if (typeof step.run !== "string") return;
-
-            // Check every invocation, not just the first one in a chained or
-            // multi-line shell command. Ignore shell comments so a commented
-            // flag cannot make an unsafe install look protected.
-            const script = step.run.replace(/\\\r?\n/g, " ");
-            for (const line of script.split("\n")) {
-                const commandLine = line.replace(/(^|\s)#.*$/, "");
-                for (const match of commandLine.matchAll(/\bnpm\s+ci\b([^;&|\n]*)/g)) {
-                    assert.match(
-                        match[1],
-                        /(?:^|\s)--ignore-scripts(?:\s|$)/,
-                        `${name} job ${jobName} step ${index + 1} runs npm ci without --ignore-scripts`
-                    );
-                }
+            if (typeof step.run === "string") {
+                assertSafeNpmCiCommands(name, jobName, index, step.run);
             }
         });
+    }
+});
+
+test("the npm ci security check rejects chained installs and quoted hashes", () => {
+    const location = ["fixture.yml", "ci", 0];
+    assert.doesNotThrow(() =>
+        assertSafeNpmCiCommands(...location, "npm ci --ignore-scripts")
+    );
+    assert.doesNotThrow(() =>
+        assertSafeNpmCiCommands(...location, "npm ci --ignore-scripts # reviewed")
+    );
+
+    for (const unsafe of [
+        "npm ci",
+        "npm ci --ignore-scripts\nnpm ci",
+        "npm ci --ignore-scripts && npm ci",
+        "npm ci # --ignore-scripts",
+        'npm ci --ignore-scripts "#" && npm ci',
+        'npm ci "#" --ignore-scripts',
+    ]) {
+        assert.throws(() => assertSafeNpmCiCommands(...location, unsafe), undefined, unsafe);
     }
 });
 
